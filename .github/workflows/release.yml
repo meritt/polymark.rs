@@ -15,19 +15,21 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  GH_REPO: ${{ github.repository }}
+  TAG: ${{ github.ref_name }}
+
 jobs:
-  identity:
-    name: Identity
+  publish:
+    name: Publish
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
-      contents: read
+      actions: read
+      contents: write
     outputs:
-      source_commit: ${{ steps.identity.outputs.source_commit }}
-    env:
-      REF: ${{ github.ref_name }}
-      EVENT_COMMIT: ${{ github.sha }}
-      WORKFLOW_COMMIT: ${{ github.workflow_sha }}
+      sums_sha256: ${{ steps.verify.outputs.sums_sha256 }}
+      manifest_sha256: ${{ steps.verify.outputs.manifest_sha256 }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,208 +38,151 @@ jobs:
           persist-credentials: false
 
       - name: Identity
-        id: identity
-        run: |
-          if [[ ! "$REF" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::release ref is not a canonical vMAJOR.MINOR.PATCH"
-            exit 1
-          fi
-          source_commit="$(git rev-parse "refs/tags/$REF^{commit}")"
-          main_commit="$(git rev-parse 'refs/remotes/origin/main^{commit}')"
-          if [ "$source_commit" != "$(git rev-parse 'HEAD^{commit}')" ] ||
-             [ "$source_commit" != "$(git rev-parse "$EVENT_COMMIT^{commit}")" ] ||
-             [ "$source_commit" != "$WORKFLOW_COMMIT" ] ||
-             ! git merge-base --is-ancestor "$source_commit" "$main_commit"; then
-            echo "::error::tag, source, workflow, or protected main identity differs"
-            exit 1
-          fi
-          declared="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
-          packaged="$(jq -r .version packages/npm/package.json)"
-          if [ "v$declared" != "$REF" ] || [ "$packaged" != "$declared" ]; then
-            echo "::error::release ref, workspace version and npm package version differ"
-            exit 1
-          fi
-          echo "source_commit=$source_commit" >> "$GITHUB_OUTPUT"
-
-  gates:
-    name: Gates
-    needs: identity
-    permissions:
-      contents: read
-    uses: ./.github/workflows/ci.yml
-
-  build:
-    name: Build
-    needs:
-      - identity
-      - gates
-    runs-on: macos-26
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    outputs:
-      sums_sha256: ${{ steps.package.outputs.sums_sha256 }}
-      manifest_sha256: ${{ steps.package.outputs.manifest_sha256 }}
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup
-        run: rustup toolchain install
-
-      - name: Setup
-        uses: pnpm/setup@fa36a5ef7dcdefc3a7cb25655c122e00cf6e636e # v3.1.2
-        with:
-          working-directory: packages/npm
-          node-version-file: ../../.nvmrc
-          install: false
-
-      - name: Install
         env:
-          BINARYEN_SHA256: ad66da82ac13f163e424b1643f16c6dfcccc98b5966296b43e52d3cab04f84a8
+          WORKFLOW_COMMIT: ${{ github.workflow_sha }}
         run: |
-          archive="$RUNNER_TEMP/binaryen.tar.gz"
-          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --output "$archive" \
-            https://github.com/WebAssembly/binaryen/releases/download/version_133/binaryen-version_133-arm64-macos.tar.gz
-          echo "$BINARYEN_SHA256  $archive" | shasum -a 256 -c - > /dev/null
-          tar -xzf "$archive" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/binaryen-version_133/bin" >> "$GITHUB_PATH"
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          ref="refs/tags/$TAG"
+          [[ "$(git cat-file -t "$ref")" == tag ]]
+          commit=$(git rev-parse "$ref^{commit}")
+          [[ "$commit" == "$(git rev-parse 'HEAD^{commit}')" ]]
+          [[ "$commit" == "$(git rev-parse "$GITHUB_SHA^{commit}")" ]]
+          [[ "$commit" == "$(git rev-parse "$WORKFLOW_COMMIT^{commit}")" ]]
+          git merge-base --is-ancestor "$commit" refs/remotes/origin/main
+          echo "SOURCE_COMMIT=$commit" >> "$GITHUB_ENV"
+          echo "TAG_OBJECT=$(git rev-parse "$ref")" >> "$GITHUB_ENV"
 
-      - name: Package
-        id: package
-        run: |
-          cargo xtask dist "$RUNNER_TEMP/release"
-          cargo xtask pin --check "$RUNNER_TEMP/release"
-          cd "$RUNNER_TEMP/release"
-          printf 'sums_sha256=%s\nmanifest_sha256=%s\n' \
-            "$(shasum -a 256 SHA256SUMS | cut -d ' ' -f 1)" \
-            "$(shasum -a 256 release-manifest.json | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
-
-      - name: Upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-build
-          path: ${{ runner.temp }}/release/
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
-
-  publish:
-    name: Publish
-    needs:
-      - identity
-      - build
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
-    permissions:
-      attestations: read
-      contents: write
-    env:
-      REF: ${{ github.ref_name }}
-      SOURCE_COMMIT: ${{ needs.identity.outputs.source_commit }}
-      SUMS_SHA256: ${{ needs.build.outputs.sums_sha256 }}
-      MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
-      REPOSITORY: ${{ github.repository }}
-    steps:
       - name: Download
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-build
-          path: release-input
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs=$(gh api --method GET "repos/$GH_REPO/actions/workflows/ci.yml/runs" \
+            -f branch=main -f event=push -f head_sha="$SOURCE_COMMIT" -f status=success)
+          run=$(jq -r --arg commit "$SOURCE_COMMIT" --arg repo "$GH_REPO" '
+            first(.workflow_runs[] | select(.event == "push" and .head_branch == "main"
+              and .head_sha == $commit and .conclusion == "success"
+              and .head_repository.full_name == $repo) | .id) // empty' <<< "$runs")
+          if [[ -z "$run" ]]; then
+            echo "::error::No successful main push CI for $SOURCE_COMMIT"
+            exit 1
+          fi
+          artifact=$(gh api "repos/$GH_REPO/actions/runs/$run/artifacts" | jq -ce '
+            [.artifacts[] | select(.name == "release-set" and .expired == false)] |
+            if length == 1 then .[0] else error("Missing or expired main CI release-set; rerun CI for this SHA") end')
+          id=$(jq -er '.id' <<< "$artifact")
+          digest=$(jq -er '.digest | capture("^sha256:(?<hex>[a-f0-9]{64})$").hex' <<< "$artifact")
+          gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > "$RUNNER_TEMP/candidate.zip"
+          echo "$digest  $RUNNER_TEMP/candidate.zip" | sha256sum --check --status
 
       - name: Verify
-        working-directory: release-input
+        id: verify
         run: |
-          if [ "$(sha256sum SHA256SUMS | cut -d ' ' -f 1)" != "$SUMS_SHA256" ] ||
-             [ "$(sha256sum release-manifest.json | cut -d ' ' -f 1)" != "$MANIFEST_SHA256" ]; then
-            echo "::error::publication input is not the exact built set"
-            exit 1
-          fi
-          sha256sum --check --strict SHA256SUMS
-          if [ "$(ls | wc -l)" -ne "$(( $(wc -l < SHA256SUMS) + 2 ))" ]; then
-            echo "::error::publication input holds files other than the built set"
-            exit 1
-          fi
+          python3 .github/ci/verify-release.py "$RUNNER_TEMP/candidate.zip" "$RUNNER_TEMP/release"
+          cd "$RUNNER_TEMP/release"
+          printf 'sums_sha256=%s\nmanifest_sha256=%s\n' \
+            "$(sha256sum SHA256SUMS | cut -d ' ' -f 1)" \
+            "$(sha256sum release-manifest.json | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
 
       - name: Draft
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$REF" --repo "$REPOSITORY" > /dev/null 2>&1; then
-            echo "::error::release already exists; refusing to overwrite it"
-            exit 1
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --target "$SOURCE_COMMIT" --draft --title "$TAG" --notes ""
           fi
-          gh release create "$REF" --repo "$REPOSITORY" --verify-tag \
-            --target "$SOURCE_COMMIT" --draft --title "$REF" --notes ""
+          state=$(gh release view "$TAG" --json isDraft,assets)
+          for file in "$RUNNER_TEMP/release/"*; do
+            if ! jq -e --arg name "${file##*/}" 'any(.assets[]; .name == $name)' <<< "$state" > /dev/null; then
+              if [[ $(jq -r .isDraft <<< "$state") != true ]]; then
+                echo "::error::Published release is missing ${file##*/}"
+                exit 1
+              fi
+              gh release upload "$TAG" "$file"
+            fi
+          done
 
       - name: Readback
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mapfile -t assets < <(cut -d ' ' -f 3 release-input/SHA256SUMS)
-          assets+=(SHA256SUMS release-manifest.json)
-          (cd release-input && gh release upload "$REF" --repo "$REPOSITORY" "${assets[@]}")
-          mkdir -p readback
-          for asset in "${assets[@]}"; do
-            gh release download "$REF" --repo "$REPOSITORY" --dir readback --pattern "$asset"
-            cmp "release-input/$asset" "readback/$asset"
-          done
-          if [ "$(gh release view "$REF" --repo "$REPOSITORY" --json assets --jq '.assets | length')" -ne "${#assets[@]}" ]; then
-            echo "::error::release holds assets other than the built set"
-            exit 1
-          fi
+          gh release download "$TAG" --dir "$RUNNER_TEMP/readback"
+          diff -r "$RUNNER_TEMP/release" "$RUNNER_TEMP/readback"
 
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release edit "$REF" --repo "$REPOSITORY" --draft=false --latest
+        run: |
+          tag_object=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq 'select(.object.type == "tag") | .object.sha')
+          [[ "$tag_object" == "$TAG_OBJECT" ]]
+          if [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" == true ]]; then
+            gh release edit "$TAG" --draft=false --latest
+          fi
 
   immutability:
     name: Immutability
-    needs:
-      - build
-      - publish
+    needs: publish
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       attestations: read
       contents: read
     env:
-      REF: ${{ github.ref_name }}
-      SUMS_SHA256: ${{ needs.build.outputs.sums_sha256 }}
-      REPOSITORY: ${{ github.repository }}
+      SUMS_SHA256: ${{ needs.publish.outputs.sums_sha256 }}
+      MANIFEST_SHA256: ${{ needs.publish.outputs.manifest_sha256 }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Download
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/release"
-          gh release download "$REF" --repo "$REPOSITORY" --dir "$RUNNER_TEMP/release"
+        run: gh release download "$TAG" --dir "$RUNNER_TEMP/release"
 
       - name: Verify
         working-directory: ${{ runner.temp }}/release
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$(sha256sum SHA256SUMS | cut -d ' ' -f 1)" != "$SUMS_SHA256" ]; then
-            echo "::error::published release identity differs"
-            exit 1
-          fi
+          echo "$SUMS_SHA256  SHA256SUMS" | sha256sum --check --status
+          echo "$MANIFEST_SHA256  release-manifest.json" | sha256sum --check --status
           sha256sum --check --strict SHA256SUMS
           for attempt in {1..30}; do
-            if gh release verify "$REF" --repo "$REPOSITORY"; then
+            if gh release verify "$TAG"; then
               break
             fi
-            if [ "$attempt" -eq 30 ]; then
-              echo "::error::release attestation for $REF was not available after 30 attempts"
+            if [[ "$attempt" == 30 ]]; then
+              echo "::error::Release attestation unavailable for $TAG"
               exit 1
             fi
             sleep 2
           done
           for asset in *; do
-            gh release verify-asset "$REF" "$asset" --repo "$REPOSITORY"
+            gh release verify-asset "$TAG" "$asset"
           done
+
+  ship:
+    name: Ship
+    needs: immutability
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      attestations: read
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$TAG" --pattern "polymark-$TAG-npm.tgz"
+
+      - name: Verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release verify-asset "$TAG" "polymark-$TAG-npm.tgz"
+
+      - name: Submit
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+        run: |
+          export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/polymark.npmrc"
+          printf '%s\n' "//npm.pkg.github.com/:_authToken=\${NODE_AUTH_TOKEN}" > "$NPM_CONFIG_USERCONFIG"
+          node .github/ci/ship-package.mjs
