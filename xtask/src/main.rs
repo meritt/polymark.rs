@@ -454,13 +454,18 @@ impl Workspace {
 
     fn release_flags(&self) -> Result<String> {
         let sysroot = capture(rustc().args(["--print", "sysroot"]))?;
+        let version = capture(rustc().arg("-vV"))?;
+        let commit = version
+            .lines()
+            .find_map(|line| line.strip_prefix("commit-hash: "))
+            .ok_or("rustc reports no commit hash")?;
         let mut flags: Vec<String> = match env::var("CARGO_ENCODED_RUSTFLAGS") {
             Ok(flags) => flags.split('\x1f').filter(|s| !s.is_empty()).map(str::to_owned).collect(),
             Err(_) => env::var("RUSTFLAGS").unwrap_or_default().split_whitespace().map(str::to_owned).collect(),
         };
         flags.push(format!("--remap-path-prefix={}=/polymark", root().display()));
         flags.push(format!("--remap-path-prefix={}=/target", self.target.display()));
-        flags.push(format!("--remap-path-prefix={sysroot}/lib/rustlib/src/rust=/rustc"));
+        flags.push(format!("--remap-path-prefix={sysroot}/lib/rustlib/src/rust=/rustc/{commit}"));
         let metadata = metadata(&[])?;
         let packages = metadata["packages"].as_array().ok_or("cargo metadata has no packages")?;
         for package in packages.iter().filter(|p| !p["source"].is_null()) {
