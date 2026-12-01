@@ -10,7 +10,7 @@ const archive = './polymark-' + TAG + '-npm.tgz';
 const integrity = 'sha512-' + createHash('sha512').update(readFileSync(archive)).digest('base64');
 
 async function publishedIntegrity() {
-  const response = await fetch(registry + '/' + name.replace('/', '%2f'), {
+  const response = await fetch(registry + '/' + name.replaceAll('/', '%2f'), {
     headers: { Authorization: 'Bearer ' + NODE_AUTH_TOKEN },
     redirect: 'error',
     signal: AbortSignal.timeout(30_000),
