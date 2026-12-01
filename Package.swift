@@ -2,7 +2,7 @@
 import Foundation
 import PackageDescription
 
-let release: (url: String, checksum: String)? = (url: "https://github.com/meritt/polymark.rs/releases/download/v0.2.0/polymark-v0.2.0-xcframework.zip", checksum: "93d160d1a843e7270a445ae81a54764cd619c10ba8b7f41cb7ed8e28ec855b0e")
+let release: (url: String, checksum: String)? = (url: "https://github.com/meritt/polymark.rs/releases/download/v0.2.0/polymark-v0.2.0-xcframework.zip", checksum: "3542fce93ad6986f109c2f61301d44732950c8d999443c3f768d900d363f60ad")
 
 let local = "packages/swift/PolymarkFFI.xcframework"
 let ffi: Target
