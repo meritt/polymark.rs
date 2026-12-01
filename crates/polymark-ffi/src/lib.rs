@@ -202,14 +202,16 @@ mod tests {
         let size = size_of::<polymark_report>();
         #[expect(clippy::cast_ptr_alignment, reason = "the ABI allocator guarantees report alignment")]
         let out = polymark_alloc(size).cast::<polymark_report>();
-        assert!(!out.is_null() && out.is_aligned());
+        assert!(out.is_aligned());
         // SAFETY: `out` has the report layout and each allocation is released once.
         unsafe {
             polymark_clean(ptr::null(), 0, out);
-            assert_eq!((*out).status, POLYMARK_OK);
-            assert!(!(*out).data.is_null() && (*out).len > 0);
+            let report = out.as_ref().expect("the report is allocated");
+            assert_eq!(report.status, POLYMARK_OK);
+            assert!(!report.data.is_null() && report.len > 0);
             polymark_report_free(out);
-            assert!((*out).data.is_null() && (*out).len == 0);
+            let report = out.as_ref().expect("the report is allocated");
+            assert!(report.data.is_null() && report.len == 0);
             polymark_dealloc(out.cast(), size);
         }
     }
