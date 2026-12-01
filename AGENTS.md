@@ -1,4 +1,4 @@
-# polymark
+# AGENTS.md
 
 Rust core behind a C ABI, shipped as a crate, a WebAssembly npm package and a Swift package. Design: [docs/architecture.md](docs/architecture.md).
 
@@ -14,7 +14,7 @@ Rust core behind a C ABI, shipped as a crate, a WebAssembly npm package and a Sw
 
 ## Toolchain
 
-rustup (pinned by `rust-toolchain.toml`; not Homebrew `rust`), macOS 26 with Xcode 26, Node.js per `.nvmrc`, pnpm 12, `wasm-opt` from binaryen 133 (`WASM_OPT` overrides the path).
+rustup (pinned by `rust-toolchain.toml`; not Homebrew `rust`), macOS deployment target 27.0, Xcode 27.2, Node.js per `.nvmrc`, pnpm 12.25.1, `wasm-opt` from binaryen 133 (`WASM_OPT` overrides the path).
 
 ## Checks
 
@@ -23,15 +23,16 @@ cargo fmt --all --check
 CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --locked
 CARGO_BUILD_WARNINGS=deny cargo clippy -p polymark-core -p polymark-ffi --locked --target wasm32-unknown-unknown
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+cargo +1.100.0 check -p polymark-core --locked
 cargo xtask header --check
 cargo deny --locked check
 cargo test --workspace --locked
 cargo package -p polymark-core --locked
-cargo +nightly-2026-11-01 miri test -p polymark-ffi --locked
+MIRIFLAGS="-Zmiri-symbolic-alignment-check" cargo +nightly-2026-12-01 miri test -p polymark-ffi --locked
 cargo xtask dist
 ```
 
-CI runs the same set and `cargo semver-checks` against the last release: `.github/workflows/ci.yml`.
+CI uses the same code and consumer checks.
 
 ## Rules
 
@@ -39,53 +40,23 @@ CI runs the same set and `cargo semver-checks` against the last release: `.githu
 - The macOS floor changes together in `Package.swift` and `MACOS` in `xtask`.
 - `testdata/cases.json` holds the expected reports, written from intended behaviour; a case changes only with the behaviour it pins. `POLYMARK_CORPUS` overrides its path.
 - `RANGES` in `signs.rs` follows `unicode-properties`: when its test fails, replace the table with the one the test prints.
-- No comments in code beyond `SAFETY:` notes, `# Safety` sections and constraints the code cannot express; design goes to `docs/architecture.md`.
+- No comments in code beyond public rustdoc, `SAFETY:` notes, `# Safety` sections and constraints the code cannot express; design goes to `docs/architecture.md`.
 - Commit messages: one Russian line, present-tense verb.
 
 ## Release
 
-1. Set `version` in `Cargo.toml` (`[workspace.package]`) and `packages/npm/package.json`; merge to `main`.
-2. Take the release set CI built for that commit and pin it:
+1. On the feature branch set the workspace, npm and Swift facade versions together. Refresh `Cargo.lock`. Use the pinned toolchain and Xcode 27.2 to prepare the candidate.
 
-   ```bash
-   gh run download <run-id> --repo meritt/polymark.rs --name release-set --dir /tmp/polymark-set
+   ```sh
+   candidate="$(mktemp -d)"
+   cargo xtask dist "$candidate"
+   cargo xtask pin "$candidate"
+   cargo xtask pin --check "$candidate"
    ```
 
-   ```bash
-   cargo xtask pin /tmp/polymark-set
-   ```
+2. Include the generated Swift URL and checksum in the version change. Check the installed npm and Swift packages. Test the npm candidate on an isolated copy of the site's text tool.
+3. After merge, wait for the successful push CI run on that exact main commit. The owner tags it with the annotated tag `vX.Y.Z`. The Release workflow retrieves the checked main artifacts, verifies their identity, reads the uploaded files back, publishes the immutable Release and uses its npm tarball for GitHub Packages.
+4. The owner downloads that same npm tarball, checks it against `SHA256SUMS` and publishes it with `pnpm publish <tarball> --access public`. From a clean checkout of the tagged commit the owner runs `cargo publish -p polymark-core --locked`. Use short-lived tokens scoped to the package and registry, stored in the local credential store. Repository settings must enable immutable releases.
+5. After npmjs publication, apply [the text editor patch](integration/simonenko-v0.2.0.patch) on the site branch, update the exact site pin and lockfile, run its vendor and build commands and compare both vendored engine files with the accepted candidate.
 
-3. Merge the pin to `main`, tag it and push the tag:
-
-   ```bash
-   git tag -a vX.Y.Z -m "vX.Y.Z"
-   ```
-
-   ```bash
-   git push origin vX.Y.Z
-   ```
-
-4. Once the Release workflow is green, publish the released tarball and the tagged crate:
-
-   ```bash
-   gh release download vX.Y.Z --repo meritt/polymark.rs --pattern polymark-vX.Y.Z-npm.tgz --dir /tmp/polymark-npm
-   ```
-
-   ```bash
-   pnpm publish /tmp/polymark-npm/polymark-vX.Y.Z-npm.tgz --access public
-   ```
-
-   ```bash
-   git checkout vX.Y.Z && cargo publish -p polymark-core --locked
-   ```
-
-Repository settings: immutable releases enabled.
-
-Recovery:
-
-| Failed at | Action |
-|---|---|
-| Identity, Gates, Build | rerun; for a code fix delete the tag (`git push origin :refs/tags/vX.Y.Z`), fix on `main`, tag again |
-| Draft, Readback, Publish | `gh release delete vX.Y.Z --repo meritt/polymark.rs --yes`, rerun |
-| Immutability | rerun the failed job |
-| Published release is wrong | release the next patch version |
+For an expired CI artifact, restore a successful push build for the same main SHA. For an interrupted release, rerun the workflow against the same tag and verified bytes. Investigate a checksum mismatch before continuing. A correction to a published immutable release requires a new version.

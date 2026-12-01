@@ -1,76 +1,38 @@
 # Architecture
 
-## Scope
+Polymark converts text for the editor on simonenko.su. The Rust crate implements a closed document model, HTML cleanup, conversion and loss reporting. It performs no I/O. Both the Wasm package and the Swift package call the same C ABI. Expected behaviour across all three clients lives in `testdata/cases.json`.
 
-polymark converts text between plain text, Markdown, HTML, rich clipboard text and Telegram MarkdownV2 through one closed document model. `transform` reads `plain`, `markdown`, `html` or `rich` and writes any of them or `telegram`, returning the result, a plain-text twin for `rich`, and a count of every loss by kind. `clean` reduces pasted HTML to what the model holds. Output is deterministic and pinned by `testdata/cases.json`.
+## Conversion
 
-## Components
+`cast(text, from, to)` accepts plain text, Markdown, HTML or a rich editor fragment. The output can also be Telegram MarkdownV2. The report contains `result` and `warnings`. Rich output includes its `plain` representation. `clean(html)` produces sanitized HTML, plain text and counts of losses from the original paste in one parse. An empty input yields empty strings and empty warnings. Removing a supported form of decoration counts as a loss whenever the destination cannot represent it.
 
-```text
-                    polymark-core        pure functions; no I/O, no unsafe
-                          │              pulldown-cmark for Markdown, html5ever for HTML
-                    polymark-ffi         C ABI; the only unsafe code
-                ┌─────────┴──────────┐
-  polymark.wasm + polymark.js    PolymarkFFI.xcframework + Polymark (Swift)
-```
+Markdown uses CommonMark with GFM extensions. HTML uses html5ever fragment parsing. Normalization merges neighbouring runs, collapses nested instances of a mark and moves edge whitespace outside marks. The Markdown writer parses its own output back and compares documents. It retries with stricter escaping, then with the marks removed and an `unmarked` warning. A remaining mismatch returns `representation`.
 
-Dependencies point down only. Bindings add no policy: they marshal arguments, map status codes and decode the report.
+## Limits
 
-## Pipeline
-
-```text
-source ─► validate ─► parse ─► normalize ─► losses ─► write ─► report
-            │           │          │                     │
-            │           │          │                     └─ Markdown is parsed back and compared
-            │           │          └─ one canonical form per mark
-            │           └─ plain lines, CommonMark + GFM, browser-like HTML DOM; rich goes through clean
-            └─ non-empty, no NUL, LF line breaks
-```
-
-- **Parse.** Markdown is CommonMark with GFM tables, task lists, strikethrough, footnotes and autolinks. HTML is built into a flat DOM as `template.innerHTML` would build it; styles, scripts, forms and hidden blocks are dropped.
-- **Normalize.** Adjacent nodes merge, a mark never nests in itself, and spaces move outside its edges. Before Markdown, marks that Markdown cannot open or close in place are narrowed or removed.
-- **Losses.** Everything the target cannot hold, and everything found in the source, is counted in `Warnings` by key.
-- **Write.** Markdown is verified: the result is parsed again and compared with the normalized tree. On a mismatch it is rewritten with strict escaping, then without marks and with `unmarked`; if that still differs, the result is `representation`. Written Markdown therefore always reads back as the same document.
-
-Character classes, `trim` and lengths follow JavaScript, so limits and results match what a browser computes.
-
-## Bounds
-
-| Limit | Value | On excess |
+| Input or operation | Inclusive limit | Failure |
 |---|---|---|
-| `LIMIT` | 30 000 UTF-16 units of input | `length` |
-| output | 5 × `LIMIT` UTF-16 units | `output` |
-| model | 5000 nodes, 16 levels | `structure` |
-| HTML input | 2000 tags, 5000 nodes | `htmlLimit` |
-| `clean` | 2 000 000 UTF-16 units, 50 000 tags, 100 000 nodes | `length`, `htmlLimit` |
-| Telegram | 4096 visible characters | `length` |
+| Plain, Markdown and ordinary HTML source | 30,000 UTF-16 units | `too_large` |
+| Rich editor text | 30,000 UTF-16 units of decoded text nodes before normalization | `too_large` |
+| Raw rich input and clipboard HTML for cleanup | 2,000,000 UTF-16 units | `too_large` |
+| Literal `<` characters | 2,000 in ordinary HTML, 50,000 in raw HTML | `htmlLimit` |
+| HTML parsing | 5,000 DOM nodes in ordinary HTML, 100,000 in raw HTML, depth 64, 50,000,000 units of tree work, 1,000,000,000 attribute pairs | `too_complex` |
+| Conversion document | 5,000 nodes, depth 16 | `too_complex` |
+| Table | 100 rows, 20 columns | `table` |
+| Conversion output | 150,000 UTF-16 units | `output` |
 
-## C ABI
+The DOM limit counts the fragment root and leaves out the document and the detached context element. Tree work counts calls from the parser, the nodes they visit and attribute copies with the bytes of their names and values. The parser also clones and sorts the attributes of every open formatting element to compare them with a new one, up to 64 at a time, so each formatting element is charged for the widest one seen. A mismatched end tag copies those attributes without creating an element, so every chunk with a tag is charged for the widest one too. html5ever compares each attribute with the earlier names of its tag and makes no calls to the tree until the tag ends. The source is fed in chunks of at most 512 bytes. A chunk with a possible tag ends at its first `>`. While chunks produce no calls, every `<` is followed as a possible tag through the attribute states of the HTML tokenizer, quotes included, and the longest attribute list is charged. A call to the tree drops the older possibilities, so script, style and ordinary text cost nothing. A mark or link around several blocks is copied into each of them, and Markdown output splits it around multi-line code. Every copy costs 500 units plus the bytes of its address and title, up to 50,000,000 units for each of the two steps. Markdown above the output limit is refused before it is read back.
 
-- Text is UTF-8 in memory from `polymark_alloc`, released with `polymark_dealloc`.
-- `polymark_transform` and `polymark_clean` fill a `polymark_report`: a status and, on `POLYMARK_OK`, JSON released with `polymark_report_free`. The JSON is the same on every platform: `{ result, plain?, warnings }` or `{ error }`. The core writes it without serde.
-- The status reports a call error only: input that is not UTF-8 or a format index out of range. A refused conversion is `{ error }` inside the report.
-- Calls keep no state between them and run on any thread.
-- A panic never crosses the boundary. Native builds return `POLYMARK_INTERNAL`; in wasm32 a panic traps the instance.
-- `polymark_version` identifies the build. Bindings refuse a library whose version differs from their own.
-- cbindgen generates `include/polymark.h` from `polymark-ffi`; Miri runs the ABI tests.
+The rich counter follows the editor's `textContent.length`. Tags and element boundaries add zero, a literal LF counts once and an emoji outside the BMP counts twice. The plain representation still includes line and paragraph breaks. Telegram output above 4,096 visible UTF-16 units succeeds with the `long` warning. The caller sees `unicode` for prohibited input characters and `unsupported` for a construct the engine cannot process.
 
-## Bindings
+## ABI and packages
 
-**WebAssembly.** `polymark.wasm` is the `cdylib` of `polymark-ffi` with no generated glue, optimized for size with `wasm-opt -Oz`: it is downloaded before the first conversion, which takes milliseconds at any level. `polymark.js` is one ES module without static imports, so it runs in a page, a worker and Node; it reads a file only for a `file:` URL. A lone surrogate cannot be written as UTF-8, so `transform` and `clean` answer `{ error: 'unicode' }` before the call. Results are read from memory only after the call, which may have grown it.
+The C library exports `polymark_cast`, `polymark_clean` and `polymark_version`. Text crosses the ABI as UTF-8. The caller owns the outer report storage. It releases the report payload with `polymark_report_free` and any allocation from `polymark_alloc` with `polymark_dealloc`. Swift uses stack storage for the outer report. On wasm32 the report occupies 12 bytes with fields at offsets 0, 4 and 8. The generated C header is checked against the Rust declarations.
 
-**Swift.** `PolymarkFFI.xcframework` holds one universal static library for `arm64` and `x86_64` with the header as module `PolymarkFFI` under `Headers/PolymarkFFI/`, which keeps its module map distinct from other Rust libraries in the same app. `Package.swift` uses a local build when present, otherwise the release binary pinned by URL and checksum. `Polymark` decodes the same JSON and throws a typed `PolymarkError` with the same codes.
+The npm package exposes an autonomous ES module and a separate Wasm binary. Its named async `load(compiledModule)` instantiates locally and verifies the embedded version. The instance exposes synchronous `cast` and `clean` and a string `version`. Domain errors throw an `Error` with a stable string `code`. A Wasm trap gives `internal`; the failing input is dropped and the next operation uses a fresh instance from the cached module. A mixed JS/Wasm pair gives `version`. The site's worker separately checks the expected version of the whole package before accepting work.
 
-## Conformance
-
-`testdata/cases.json` lists conversions and cleanings with the exact report each must produce: every `from` → `to` pair, warnings, tables, code boundaries, attributes, images and every refusal. The Rust, WebAssembly and Swift test suites all replay it.
+The Swift package wraps a universal static library with headers under `Headers/PolymarkFFI/`. The directory named after the module keeps its `module.modulemap` apart from other XCFrameworks in the same application. Swift checks the linked FFI version even when SwiftPM selects a locally built XCFramework. Its operations return typed reports or throw `PolymarkError`.
 
 ## Distribution
 
-| Artifact | Consumer |
-|---|---|
-| `polymark-core` crate | crates.io |
-| `polymark-vX.Y.Z-npm.tgz`, package `@meritt/polymark-wasm` | npmjs.com |
-| `polymark-vX.Y.Z-xcframework.zip` | SwiftPM, through `Package.swift`, macOS 26 |
-
-The release set is reproducible: the tarball and the zip have fixed entry order, times and modes. The checksum pinned in `Package.swift` before tagging is therefore the checksum of the tagged build.
+`cargo xtask dist` packages the optimized Wasm and the macOS 27.0 XCFramework. It tests the consumer archives and records their sizes and hashes. Archive entries carry 1 January 2000 UTC because ZIP stores local time and starts in 1980. The Swift consumer directory is named `polymark.rs` because SwiftPM takes the identity of a path dependency from its directory. Xcode 27.2 and Rust 1.100.1 build the Apple binary. The Swift checksum is calculated from the candidate ZIP before merge. CI checks the pin and stores a release set for each successful main commit. A version tag promotes that commit's verified artifacts. The npm tarball is shared by GitHub Packages and the owner's manual npmjs publication. The owner publishes the tagged core crate to crates.io.
