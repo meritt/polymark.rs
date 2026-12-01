@@ -1,3 +1,7 @@
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
 mod chars;
 mod clean;
 mod dom;
@@ -11,32 +15,45 @@ mod write;
 
 use std::fmt::Write;
 
-use chars::{is_blank, utf16_len};
+use chars::{is_blank, line_feeds, utf16_len};
 use clean::{clean_plain, clean_tree, plain_tree, trim_lines, unicode_warnings, unlink_addresses};
 use normalize::{losses, normalize, prepare_markdown, repair_marks, unmark};
 use write::{Format, serialize};
 
 pub use model::{Failure, LIMIT, Result, Warnings};
-use model::{Kind, Node};
+use model::{Kind, Node, Wrapping};
 
+/// The format in which the source is supplied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
+    /// Unformatted text.
     Plain,
+    /// Markdown with supported GFM extensions.
     Markdown,
+    /// An HTML fragment.
     Html,
+    /// An editor HTML fragment, limited by its decoded text with `style` and
+    /// `script` contents included. Pass clipboard HTML through [`clean`] first.
     Rich,
 }
 
+/// The requested representation of the result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Output {
+    /// Unformatted text.
     Plain,
+    /// Markdown verified by reading it back.
     Markdown,
+    /// An HTML fragment.
     Html,
+    /// Both an HTML fragment and a plain-text representation.
     Rich,
+    /// Telegram `MarkdownV2` with counted formatting losses.
     Telegram,
 }
 
 impl Input {
+    /// Parses the lowercase name used by the bindings.
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
         match name {
@@ -50,6 +67,7 @@ impl Input {
 }
 
 impl Output {
+    /// Parses the lowercase name used by the bindings.
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
         match name {
@@ -63,15 +81,22 @@ impl Output {
     }
 }
 
+/// The output and counted warnings from a successful operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Converted {
+    /// Text serialized in the requested format.
     pub result: String,
+    /// Plain-text twin provided by [`clean`] and [`Output::Rich`].
     pub plain: Option<String>,
+    /// Losses and special characters found during conversion.
     pub warnings: Warnings,
 }
 
-fn validate(source: &str) -> Result<()> {
-    if source.is_empty() || utf16_len(source) > LIMIT {
+const CLIPBOARD_LIMIT: usize = 2_000_000;
+const OUTPUT_LIMIT: usize = LIMIT * 5;
+
+fn validate(source: &str, limit: usize) -> Result<()> {
+    if source.len() > 3 * limit || utf16_len(source) > limit {
         return Err(Failure::Length);
     }
 
@@ -80,14 +105,6 @@ fn validate(source: &str) -> Result<()> {
     }
 
     Ok(())
-}
-
-fn tree(value: &str, from: Input, warnings: &mut Warnings) -> Result<Node> {
-    match from {
-        Input::Plain => Ok(plain_tree(&clean_plain(value), warnings)),
-        Input::Markdown => markdown::parse(value, warnings),
-        Input::Html | Input::Rich => html::parse(value, html::BOUNDS, warnings),
-    }
 }
 
 fn found(tree: &Node, warnings: &mut Warnings) {
@@ -120,9 +137,15 @@ fn markdown(document: &mut Node, warnings: &mut Warnings) -> Result<String> {
         let expected = comparable(document);
 
         for strict in [false, true] {
-            let result = serialize(document, Format::Markdown, warnings, strict)?;
+            let mut written = Warnings::default();
+            let result = serialize(document, Format::Markdown, &mut written, strict)?;
+
+            if utf16_len(&result) > OUTPUT_LIMIT {
+                return Err(Failure::Output);
+            }
 
             if comparable(&markdown::parse(&result, &mut Warnings::default())?) == expected {
+                warnings.merge(written);
                 return Ok(result);
             }
         }
@@ -131,29 +154,18 @@ fn markdown(document: &mut Node, warnings: &mut Warnings) -> Result<String> {
     Err(Failure::Representation)
 }
 
-fn convert(source: &str, from: Input, to: Output) -> Result<Converted> {
-    let mut warnings = Warnings::default();
+fn html_tree(source: &str, bounds: html::Bounds, warnings: &mut Warnings) -> Result<Node> {
+    let mut document = html::parse(source, bounds, warnings)?;
+    found(&document, warnings);
+    clean_tree(&mut document);
+    normalize(&mut document, warnings);
+    clean_tree(&mut document);
+    Ok(document)
+}
 
-    validate(source)?;
-
-    let value = source.replace("\r\n", "\n").replace('\r', "\n");
-
-    if from == Input::Plain && to == Output::Plain {
-        unicode_warnings(&value, &mut warnings);
-
-        return Ok(Converted { result: clean_plain(&value), plain: None, warnings });
-    }
-
-    let mut document = tree(&value, from, &mut warnings)?;
-
-    found(&document, &mut warnings);
-
-    if from == Input::Html {
-        clean_tree(&mut document);
-    }
-
+fn render(mut document: Node, to: Output, mut warnings: Warnings) -> Result<Converted> {
     if to == Output::Markdown {
-        prepare_markdown(&mut document, &mut warnings);
+        prepare_markdown(&mut document, &mut warnings, &mut Wrapping::default())?;
     }
 
     normalize(&mut document, &mut warnings);
@@ -166,39 +178,58 @@ fn convert(source: &str, from: Input, to: Output) -> Result<Converted> {
 
     losses(&document, to == Output::Plain, &mut warnings);
 
-    let (result, plain) = match to {
-        Output::Telegram => (telegram::telegram(&document, &mut warnings)?, None),
-        Output::Markdown => (markdown(&mut document, &mut warnings)?, None),
-        Output::Rich => {
-            let plain = serialize(&document, Format::Plain, &mut Warnings::default(), false)?;
-
-            (serialize(&document, Format::Html, &mut warnings, false)?, Some(plain))
-        }
-        Output::Plain => (serialize(&document, Format::Plain, &mut warnings, false)?, None),
-        Output::Html => (serialize(&document, Format::Html, &mut warnings, false)?, None),
+    let plain = (to == Output::Rich)
+        .then(|| serialize(&document, Format::Plain, &mut Warnings::default(), false))
+        .transpose()?;
+    let result = match to {
+        Output::Telegram => telegram::telegram(&document, &mut warnings)?,
+        Output::Markdown => markdown(&mut document, &mut warnings)?,
+        Output::Plain => serialize(&document, Format::Plain, &mut warnings, false)?,
+        Output::Html | Output::Rich => serialize(&document, Format::Html, &mut warnings, false)?,
     };
 
     Ok(Converted { result, plain, warnings })
 }
 
-pub fn clean(source: &str) -> Result<String> {
-    if utf16_len(source) > 2_000_000 {
-        return Err(Failure::Length);
-    }
-
-    let bounds = html::Bounds { tags: 50_000, nodes: 100_000 };
-    let mut document = html::parse(source, bounds, &mut Warnings::default())?;
-
-    clean_tree(&mut document);
-    normalize(&mut document, &mut Warnings::default());
-    serialize(&document, Format::Html, &mut Warnings::default(), false)
+/// Cleans clipboard HTML, returning both HTML and plain text with the source warnings.
+pub fn clean(source: &str) -> Result<Converted> {
+    validate(source, CLIPBOARD_LIMIT)?;
+    let mut warnings = Warnings::default();
+    let tree = html_tree(source, html::CLEAN_BOUNDS, &mut warnings)?;
+    render(tree, Output::Rich, warnings)
 }
 
-pub fn transform(source: &str, from: Input, to: Output) -> Result<Converted> {
-    let mut converted =
-        if from == Input::Rich { convert(&clean(source)?, Input::Html, to)? } else { convert(source, from, to)? };
+/// Converts text between supported formats. An empty input produces an empty result.
+pub fn cast(source: &str, from: Input, to: Output) -> Result<Converted> {
+    let mut warnings = Warnings::default();
+    validate(source, if from == Input::Rich { CLIPBOARD_LIMIT } else { LIMIT })?;
+    let converted = match from {
+        Input::Plain => {
+            let text = clean_plain(&line_feeds(source));
+            unicode_warnings(&text, &mut warnings);
+            if to == Output::Plain {
+                Converted { result: text, plain: None, warnings }
+            } else {
+                render(plain_tree(&text, &mut warnings)?, to, warnings)?
+            }
+        }
+        Input::Markdown => {
+            let document = markdown::parse(&line_feeds(source), &mut warnings)?;
+            found(&document, &mut warnings);
+            render(document, to, warnings)?
+        }
+        Input::Html | Input::Rich => {
+            let bounds = if from == Input::Rich { html::RICH_BOUNDS } else { html::BOUNDS };
+            render(html_tree(source, bounds, &mut warnings)?, to, warnings)?
+        }
+    };
+    finish(converted)
+}
 
-    if utf16_len(&converted.result) > LIMIT * 5 {
+fn finish(mut converted: Converted) -> Result<Converted> {
+    if utf16_len(&converted.result) > OUTPUT_LIMIT
+        || converted.plain.as_ref().is_some_and(|plain| utf16_len(plain) > OUTPUT_LIMIT)
+    {
         return Err(Failure::Output);
     }
 
@@ -229,6 +260,7 @@ fn quote(value: &str, out: &mut String) {
     out.push('"');
 }
 
+/// Serializes a success or refusal to the JSON representation shared by the bindings.
 #[must_use]
 pub fn report(outcome: &Result<Converted>) -> String {
     let mut out = String::new();
@@ -266,31 +298,12 @@ pub fn report(outcome: &Result<Converted>) -> String {
     out
 }
 
-#[must_use]
-pub fn report_clean(outcome: &Result<String>) -> String {
-    let mut out = String::new();
-
-    match outcome {
-        Err(failure) => {
-            out.push_str("{\"error\":");
-            quote(failure.code(), &mut out);
-        }
-        Ok(result) => {
-            out.push_str("{\"result\":");
-            quote(result, &mut out);
-        }
-    }
-
-    out.push('}');
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn run(source: &str, from: &str, to: &str) -> String {
-        transform(source, Input::parse(from).unwrap(), Output::parse(to).unwrap())
+        cast(source, Input::parse(from).unwrap(), Output::parse(to).unwrap())
             .map_or_else(|failure| format!("!{}", failure.code()), |converted| converted.result)
     }
 
@@ -329,8 +342,93 @@ mod tests {
     }
 
     #[test]
+    fn raw_text_limits() {
+        let text = "a".repeat(LIMIT);
+        assert_eq!(cast(&text, Input::Plain, Output::Plain).unwrap().result, text);
+        assert_eq!(cast(&(text + "b"), Input::Plain, Output::Plain), Err(Failure::Length));
+        let comment = format!("<!--{}-->", "a".repeat(CLIPBOARD_LIMIT - 7));
+        assert_eq!(clean(&comment).unwrap().result, "");
+        assert_eq!(clean(&(comment + "x")), Err(Failure::Length));
+    }
+
+    #[test]
+    fn bounds_the_link_copies_around_code_blocks() {
+        let link = |title: usize| {
+            format!("<a href='/' title='{}'>{}</a>", "t".repeat(title), "x<code>a\nb</code>".repeat(500))
+        };
+        assert_eq!(cast(&link(200_000), Input::Rich, Output::Markdown), Err(Failure::Structure));
+        assert_eq!(cast(&link(1000), Input::Rich, Output::Markdown), Err(Failure::Output));
+        assert!(cast(&link(20), Input::Rich, Output::Markdown).is_ok());
+    }
+
+    #[test]
+    fn rich_counts_text_before_normalization() {
+        let text = "😀".repeat(LIMIT / 2);
+        let markup = format!("<p><strong>{text}</strong></p><br>");
+        assert_eq!(cast(&markup, Input::Rich, Output::Plain).unwrap().result, text);
+        assert_eq!(cast(&(markup + " "), Input::Rich, Output::Plain), Err(Failure::Length));
+    }
+
+    #[test]
+    fn plain_model_budget_counts_paragraphs_and_breaks() {
+        for separator in ["\n\n", "\n"] {
+            let mut input = format!("{}a", format!("a{separator}").repeat(2498));
+            assert!(cast(&input, Input::Plain, Output::Html).is_ok());
+            input.push_str(separator);
+            input.push('a');
+            assert_eq!(cast(&input, Input::Plain, Output::Html), Err(Failure::Structure));
+            assert_eq!(cast(&input, Input::Plain, Output::Plain).unwrap().result, input);
+        }
+    }
+
+    #[test]
+    fn markdown_preserves_the_formatted_address_and_other_paragraphs() {
+        let html =
+            "<p><a href=\"https://example.org\"><strong>https://example.org</strong></a></p>\n<p><em>важно</em></p>";
+        let written = cast(html, Input::Html, Output::Markdown).unwrap();
+        assert!(!written.warnings.has("unmarked"));
+        assert_eq!(cast(&written.result, Input::Markdown, Output::Html).unwrap().result, html);
+    }
+
+    #[test]
+    fn clipboard_counts_special_characters_once() {
+        let fragment = "<p><em>a\u{200b}</em></p>";
+        let cleaned = clean(fragment).unwrap();
+        assert_eq!(cleaned.warnings.0, [("zeroWidth", 1)]);
+        let converted = cast(fragment, Input::Rich, Output::Plain).unwrap();
+        assert_eq!(converted.warnings.0, [("zeroWidth", 1), ("formatting", 1)]);
+    }
+
+    #[test]
+    fn html_table_dimensions() {
+        let table = |rows: usize, columns: usize| {
+            let row = format!("<tr>{}</tr>", "<td>x</td>".repeat(columns));
+            format!("<table>{}</table>", row.repeat(rows))
+        };
+        for (rows, columns) in [(100, 1), (1, 20)] {
+            assert!(cast(&table(rows, columns), Input::Html, Output::Plain).is_ok());
+        }
+        for (rows, columns) in [(101, 1), (1, 21)] {
+            assert_eq!(cast(&table(rows, columns), Input::Html, Output::Plain), Err(Failure::Table));
+        }
+    }
+
+    #[test]
+    fn cast_output_limit_is_inclusive() {
+        let text = format!("{}<<", "&".repeat(29_997));
+        assert_eq!(cast(&text, Input::Plain, Output::Html).unwrap().result.len(), LIMIT * 5);
+        assert_eq!(cast(&(text + "x"), Input::Plain, Output::Html), Err(Failure::Output));
+    }
+
+    #[test]
+    fn unsupported_model() {
+        let tree = Node::parent(Kind::Document, vec![Node::text("outside a paragraph")]);
+        assert_eq!(model::check(&tree), Err(Failure::Unsupported));
+    }
+
+    #[test]
     fn reports_failures() {
-        assert_eq!(run("", "plain", "html"), "!length");
+        assert_eq!(run("", "plain", "html"), "");
         assert_eq!(report(&Err(Failure::Table)), "{\"error\":\"table\"}");
     }
 }

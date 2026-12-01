@@ -1,6 +1,6 @@
 {
   "name": "@meritt/polymark-wasm",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Converts text between plain text, Markdown, HTML, rich text and Telegram MarkdownV2 through one document model, in WebAssembly",
   "keywords": [
     "converter",
@@ -23,16 +23,20 @@
   },
   "type": "module",
   "engines": {
-    "node": ">=26.13.0"
+    "node": ">=26.13.1"
   },
   "sideEffects": false,
   "exports": {
-    ".": "./polymark.js",
+    ".": {
+      "types": "./polymark.d.ts",
+      "default": "./polymark.js"
+    },
     "./polymark.wasm": "./polymark.wasm"
   },
   "files": [
     "polymark.js",
-    "polymark.wasm"
+    "polymark.wasm",
+    "polymark.d.ts"
   ],
   "publishConfig": {
     "access": "public"
@@ -40,13 +44,15 @@
   "devEngines": {
     "packageManager": {
       "name": "pnpm",
-      "version": "^12.15.0",
+      "version": "12.25.1",
       "onFail": "download"
     },
     "runtime": {
       "name": "node",
-      "version": "^26.13.0",
+      "version": "26.14.0",
       "onFail": "error"
     }
-  }
+  },
+  "packageManager": "pnpm@12.25.1",
+  "types": "./polymark.d.ts"
 }

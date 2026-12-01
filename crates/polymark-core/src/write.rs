@@ -3,7 +3,7 @@ use std::fmt::Write;
 
 use crate::chars::{Kind as Class, is_space, kind};
 use crate::clean::address;
-use crate::model::{Failure, Kind, Node, Result, Warnings, segments, visible};
+use crate::model::{Failure, Kind, Node, Result, Warnings, segments};
 use crate::normalize::marker;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -493,7 +493,7 @@ fn protected_prose(children: &[Node], line_start: bool, strict: bool) -> Result<
         }
 
         for position in 0..flow.len() {
-            if !flow[position].is(Kind::Text) {
+            if !flow[position].is(Kind::Text) || shape.linked.contains(&position) {
                 continue;
             }
 
@@ -600,7 +600,8 @@ fn markdown_link(node: &Node, content: &str, alone: bool) -> String {
         && !href.chars().any(|char| is_space(char) || matches!(char, '<' | '>'))
         && !href.ends_with(['.', ',', ':', ';', '!', '?', '\'', '"', ')', ']', '*', '_', '~']);
 
-    if alone && node.title.is_empty() && bare && visible(node) == *href {
+    let simple_label = matches!(node.children.as_slice(), [label] if label.is(Kind::Text) && label.value == *href);
+    if alone && node.title.is_empty() && bare && simple_label {
         return href.clone();
     }
 
@@ -856,9 +857,7 @@ impl Writer<'_> {
             for item in &node.children {
                 let mut body = Vec::new();
 
-                for position in 0..item.children.len() {
-                    let child = &item.children[position];
-
+                for child in &item.children {
                     body.push(if tight && child.is(Kind::Paragraph) {
                         inlines(&child.children, self.format)?
                     } else {
@@ -958,6 +957,11 @@ mod tests {
 
     fn markdown(tree: &Node) -> String {
         serialize(tree, Format::Markdown, &mut Warnings::default(), false).unwrap()
+    }
+
+    #[test]
+    fn markdown_inline_code_cannot_represent_a_line_feed() {
+        assert_eq!(code_span("first\nsecond"), Err(Failure::Representation));
     }
 
     #[test]

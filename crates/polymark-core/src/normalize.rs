@@ -1,5 +1,5 @@
 use crate::chars::{Kind as Class, is_sign, is_space, kind};
-use crate::model::{Kind, Node, Warnings, segments_mut};
+use crate::model::{Kind, Node, Result, Warnings, Wrapping, segments_mut};
 
 fn edge(children: &mut Vec<Node>, leading: bool) -> Vec<Node> {
     let mut moved = Vec::new();
@@ -389,14 +389,14 @@ fn squash_lines(value: &str) -> String {
     result
 }
 
-pub fn prepare_markdown(tree: &mut Node, warnings: &mut Warnings) {
+pub fn prepare_markdown(tree: &mut Node, warnings: &mut Warnings, wrapping: &mut Wrapping) -> Result<()> {
     if tree.is(Kind::Table) {
         flatten_table(tree, warnings);
-        return;
+        return Ok(());
     }
 
     if !tree.kind.is_container() {
-        return;
+        return Ok(());
     }
 
     if tree.is(Kind::Heading) {
@@ -412,7 +412,7 @@ pub fn prepare_markdown(tree: &mut Node, warnings: &mut Warnings) {
     }
 
     for child in &mut tree.children {
-        prepare_markdown(child, warnings);
+        prepare_markdown(child, warnings, wrapping)?;
     }
 
     for child in &mut tree.children {
@@ -435,7 +435,7 @@ pub fn prepare_markdown(tree: &mut Node, warnings: &mut Warnings) {
         for item in std::mem::take(&mut child.children) {
             if item.is(Kind::CodeBlock) {
                 if !pending.is_empty() {
-                    children.push(Node { children: std::mem::take(&mut pending), ..child.clone() });
+                    children.push(wrapping.wrap(std::mem::take(&mut pending), &child)?);
                 }
 
                 children.push(item);
@@ -450,6 +450,7 @@ pub fn prepare_markdown(tree: &mut Node, warnings: &mut Warnings) {
     }
 
     tree.children = children;
+    Ok(())
 }
 
 pub fn losses(tree: &Node, plain: bool, warnings: &mut Warnings) {

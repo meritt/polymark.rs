@@ -1,0 +1,439 @@
+--- a/public/js/text.js
++++ b/public/js/text.js
+@@ -1,9 +1,11 @@
++import { failure as fault } from './channel.js';
+ import { engine } from './engine.js';
+ import { fileFormat, textFiles } from './files.js';
+ import { highlightCode } from './code-tokens.js';
+ import { announcer, copyExactly, copyText, detectFormat, dim, uncopied } from './tools.js';
+
+ const limit = 30000;
++const rawLimit = 2000000;
+ const long = 'Текст длиннее 30 000 знаков. Разделите его на части.';
+ const unavailable = 'Не удалось загрузить обработку. Проверьте соединение и повторите.';
+ const updated = 'Обработка обновилась. Перезагрузите страницу.';
+@@ -38,14 +40,15 @@
+   new URL('./text/polymark.js', import.meta.url),
+   new URL('./text/polymark.wasm', import.meta.url),
+   undefined,
+-  '0.1.0'
++  '0.2.0'
+ );
+ const messages = {
+   format: 'Выберите формат из списка.',
+-  length: long,
++  too_large: long,
++  rawLimit: 'HTML длиннее 2 000 000 знаков. Вставьте меньший фрагмент.',
+   unicode:
+     'В тексте есть повреждённые или недопустимые символы. Попробуйте скопировать его заново.',
+-  structure:
++  too_complex:
+     'В тексте слишком сложная разметка. Упростите вложенные списки и блоки или обработайте текст по частям.',
+   table: 'Упростите таблицу: не больше 100 строк и 20 столбцов.',
+   htmlLimit: 'В HTML слишком много знаков «<» — больше 2000. Разделите текст на части.',
+@@ -93,6 +96,7 @@
+ let resultFormat = 'plain';
+ let reading = 'markdown';
+ let alternative = '';
++let pasteWarnings = {};
+
+ function say(value, spoken = value) {
+   status.textContent = value;
+@@ -166,7 +170,7 @@
+   try {
+     await formatter.ready();
+   } catch (failed) {
+-    reason = failed.code ?? failed.message;
++    reason = failed.code ?? 'loading';
+   }
+
+   if (current !== revision || owner !== edit) {
+@@ -193,18 +197,16 @@
+   }
+ }
+
+-async function convert(operation, args) {
++function convert(operation, args) {
+   if (outdated) {
+-    throw new Error('version');
+-  }
+-
+-  const report = await formatter.call(operation, args, 10000);
+-
+-  if (report.error) {
+-    throw new Error(report.error);
+-  }
+-
+-  return report;
++    throw fault('version');
++  }
++
++  if ((operation === 'clean' || args[1] === 'rich') && args[0].length > rawLimit) {
++    throw fault(operation === 'clean' ? 'too_large' : 'rawLimit');
++  }
++
++  return formatter.call(operation, args, 10000);
+ }
+
+ function clearInvalid() {
+@@ -257,7 +259,7 @@
+   }
+
+   if (size() > limit) {
+-    failure('length');
++    failure('too_large');
+     return;
+   }
+
+@@ -284,10 +286,14 @@
+   const invalid = !environmental.has(known);
+   let message = messages[known];
+
++  if (operation === 'rich' && code === 'htmlLimit') {
++    message = 'В разметке редактора больше 50 000 знаков «<». Разделите текст на части.';
++  }
++
+   if (operation === 'clean') {
+     if (code === 'htmlLimit') {
+       message = 'В HTML из буфера больше 50 000 знаков «<». Вставьте меньший фрагмент.';
+-    } else if (code === 'pasteLimit') {
++    } else if (code === 'too_large') {
+       message = 'HTML из буфера длиннее 2 000 000 знаков. Вставьте меньший фрагмент.';
+     }
+
+@@ -310,7 +316,7 @@
+   }
+
+   if (!size() || size() > limit) {
+-    return 'length';
++    return 'too_large';
+   }
+
+   if (value.includes('\0') || !value.isWellFormed()) {
+@@ -330,7 +336,7 @@
+   output.textContent = result;
+   view.innerHTML = target === 'rich' ? result : '';
+   warnings.replaceChildren(
+-    ...Object.keys(changes)
++    ...[...new Set([...Object.keys(pasteWarnings), ...Object.keys(changes)])]
+       .filter(category => Object.hasOwn(losses, category))
+       .map(category => {
+         const item = document.createElement('li');
+@@ -369,19 +375,20 @@
+   }
+
+   try {
+-    const result = await convert('transform', [snapshot, input, target]);
++    const result = await convert('cast', [snapshot, input, target]);
+
+     if (current === revision) {
+       show(result, target);
+     }
+   } catch (failed) {
+     if (current === revision) {
+-      failure(failed.code ?? failed.message);
++      failure(failed.code, input);
+     }
+   }
+ }
+
+ function reset() {
++  pasteWarnings = {};
+   cancelEdit();
+   revision++;
+   clearTimeout(pending);
+@@ -470,6 +477,7 @@
+     return;
+   }
+
++  pasteWarnings = {};
+   cancelEdit();
+
+   if (!source.value) {
+@@ -502,6 +510,7 @@
+ }
+
+ function edited(event) {
++  pasteWarnings = {};
+   cancelEdit();
+
+   if (editor.textContent) {
+@@ -554,6 +563,7 @@
+ }
+
+ function enter(markup) {
++  const previous = { from: from.value, to: to.value, pasted };
+   pasted = true;
+   from.value = 'rich';
+
+@@ -564,48 +574,51 @@
+   mode(true, true);
+   editor.focus();
+
+-  if (!document.execCommand('insertHTML', false, markup)) {
+-    editor.innerHTML = markup;
+-    changed();
+-  }
++  if (document.execCommand('insertHTML', false, markup)) {
++    return true;
++  }
++
++  mode(false, true);
++  from.value = previous.from;
++  to.value = previous.to;
++  pasted = previous.pasted;
++  refuse('Не удалось вставить текст. Повторите вставку.');
++  return false;
+ }
+
+ async function paste(event) {
+   cancelEdit();
+
+   const clipboard = event.clipboardData;
++  if (!clipboard) {
++    return;
++  }
++
+   const rich = event.currentTarget === editor;
+   const fresh = (rich ? selectedAll() : whole()) && !chosen;
+-  const hasHtml = clipboard?.types.includes('text/html');
+-
+-  if (!clipboard || (!rich && !(hasHtml && (fresh || from.value === 'html')))) {
++  const formatted = rich || fresh || from.value === 'html';
++  const hasHtml = clipboard.types.includes('text/html');
++  const plain = clipboard.getData('text/plain');
++  const usable = plain && plain.length <= limit && plain.isWellFormed() && !plain.includes('\0');
++
++  if (!rich && (!hasHtml || (!formatted && usable))) {
+     return;
+   }
+
+   event.preventDefault();
+   const current = editPending();
+-  const plain = clipboard.getData('text/plain');
+-  const usable = plain.length <= limit && plain.isWellFormed() && !plain.includes('\0');
+-  const text = usable ? plain : '';
+   let cleaned;
+
+   if (hasHtml) {
+-    const markup = clipboard.getData('text/html');
+-
+     try {
+-      if (markup.length > 2000000) {
+-        throw new Error('pasteLimit');
+-      }
+-
+-      cleaned = await convert('clean', [markup]);
++      cleaned = await convert('clean', [clipboard.getData('text/html')]);
+     } catch (failed) {
+       if (!current()) {
+         return;
+       }
+
+-      const code = failed.code ?? failed.message;
+-      if (!text || Object.hasOwn(interrupted, code)) {
+-        failure(code, 'clean');
++      if (!usable || Object.hasOwn(interrupted, failed.code)) {
++        failure(failed.code, 'clean');
+         return;
+       }
+     }
+@@ -616,53 +629,56 @@
+   }
+
+   const html = cleaned?.result ?? '';
+-  const structured = /<(?!\/?(?:p|br)>)/.test(html);
+-
+-  if (!structured && !text) {
+-    if (!usable) {
+-      failure(plain.length > limit ? 'length' : 'unicode', 'clean');
+-    } else if (html) {
+-      refuse('В буфере нет обычного текста. Скопируйте его вместе с оформлением.');
+-    } else if (cleaned) {
+-      say('После очистки текста не осталось.');
+-    }
+-
+-    return;
+-  }
+-
+-  if (rich) {
+-    if (structured) {
+-      document.execCommand('insertHTML', false, html);
+-    } else if (fresh) {
++  const structured = formatted && /<(?!\/?(?:p|br)>)/.test(html);
++  const text = usable ? plain : (cleaned?.plain ?? '');
++
++  if (!structured && (!text || text.length > limit)) {
++    if (text.length > limit || (!cleaned && plain.length > limit)) {
++      refuse(long);
++    } else if (!cleaned && plain) {
++      failure('unicode', 'clean');
++    } else {
++      refuse('После очистки текста не осталось.');
++    }
++    return;
++  }
++
++  if (rich && (structured || !fresh)) {
++    const inserted = structured
++      ? document.execCommand('insertHTML', false, html)
++      : document.execCommand('insertText', false, text);
++
++    if (!inserted) {
++      refuse('Не удалось вставить текст. Повторите вставку.');
++      return;
++    }
++  } else if (structured && fresh) {
++    if (!enter(html)) {
++      return;
++    }
++  } else {
++    if (rich) {
+       pasted = false;
+       mode(false);
+-      insert(text);
+     } else {
+-      document.execCommand('insertText', false, text);
+-    }
+-
+-    return;
+-  }
+-
+-  replacing();
+-
+-  if (structured && fresh) {
+-    enter(html);
+-    return;
+-  }
+-
+-  insert(structured ? html : text);
+-
+-  if (structured) {
+-    pasted = true;
+-    from.value = 'html';
+-
+-    if (!targetChosen) {
+-      to.value = targets.html;
+-    }
+-
+-    changed();
+-  }
++      replacing();
++    }
++
++    insert(structured ? html : text);
++
++    if (structured) {
++      pasted = true;
++      from.value = 'html';
++
++      if (!targetChosen) {
++        to.value = targets.html;
++      }
++
++      changed();
++    }
++  }
++
++  pasteWarnings = cleaned?.warnings ?? {};
+ }
+
+ async function switchInput() {
+@@ -691,13 +707,13 @@
+
+   if (size()) {
+     try {
+-      ({ result } = await convert('transform', [content(), reading, target]));
++      ({ result } = await convert('cast', [content(), reading, target]));
+     } catch (failed) {
+       if (owner === edit) {
+         const active = current();
+         cancelEdit();
+         if (active) {
+-          failure(failed.code ?? failed.message);
++          failure(failed.code, reading);
+         }
+       }
+       return;
+@@ -729,6 +745,8 @@
+ function accept(field, text, name) {
+   const known = fileFormat(name);
+
++  pasteWarnings = {};
++
+   mode(false);
+   field.value = text;
+   pasted = false;
+@@ -752,14 +770,16 @@
+
+ function copyResult() {
+   const rich = resultFormat === 'rich';
++  const current = revision;
+
+   if (state !== 'ready' || !output.textContent) {
+     return;
+   }
+
++  const value = rich ? alternative : output.textContent;
+   copyText({
+     button: copy,
+-    current: () => (rich ? alternative : output.textContent),
++    current: () => (current === revision && state === 'ready' ? value : null),
+     html: rich ? output.textContent : '',
+     select: rich ? view : output.parentElement,
+     note: status,
+@@ -816,6 +836,14 @@
+
+ copy.addEventListener('click', copyResult);
+ retry.addEventListener('click', ready);
++for (const element of [output.parentElement, view]) {
++  element.addEventListener('copy', event => {
++    if (state !== 'ready') {
++      event.preventDefault();
++      event.stopImmediatePropagation();
++    }
++  });
++}
+ copyExactly(output.parentElement);
+ copyExactly(view, { plain: () => alternative, html: () => output.textContent });
+ window.addEventListener('pageshow', event => {
+--- a/docs/specs/tools/text.md
++++ b/docs/specs/tools/text.md
+@@ -6,9 +6,9 @@
+
+ Пункты списков сгруппированы по роду: сначала текст (обычный, форматированный), затем разметка (Markdown, Telegram MarkdownV2 в целевом списке, HTML).
+
+-Вставка без `text/html` в буфере остаётся нативной, как и вставка в непустое поле с исходником Markdown или обычным текстом. Если в буфере есть `text/html` и вставка заменяет всё поле (в том числе пустое) при неотключённом определении либо исходный формат уже HTML, буфер очищается тем же разбором HTML (операция `clean` движка: без вычисления CSS, со своими пределами для сырого HTML из Word и Google Docs — 2 000 000 знаков, 50 000 «<» и 100 000 узлов; пределы модели те же). Если в очищенном HTML есть что-то кроме `<p>` и `<br>` и вставка заменяет всё поле при неотключённом определении, поле становится редактором форматированного текста (раздел ниже), исходный формат — «Форматированный текст», а целевой — Markdown, если его не выбрали вручную. Если исходный формат HTML и вставка правит часть поля или HTML выбран вручную, в поле вставляется этот компактный HTML как исходный код и исходный формат закрепляется как HTML. Иначе, а также при ошибке разбора, вставляется `text/plain`. Закрепление после вставки действует, пока правят часть поля: замена всего содержимого (`beforeinput` при выделении всего поля — набор, вставка, удаление) снимает его, и формат снова определяется по тексту. Ручной выбор формата так не снимается. Вставка идёт через `document.execCommand('insertText')`, чтобы работала отмена; без него — через `setRangeText`. Предел длины проверяется у содержимого поля, а не у сырого HTML буфера.
++В текстовом поле вставка без `text/html` остаётся нативной. В непустом поле с исходником Markdown или обычным текстом браузер сам вставляет пригодный `text/plain`. При HTML-only вставке страница запрашивает у движка текстовую версию. Если в буфере есть `text/html` и вставка заменяет всё поле (в том числе пустое) при неотключённом определении либо исходный формат уже HTML, буфер очищается тем же разбором HTML (операция `clean` движка: без вычисления CSS, со своими пределами для сырого HTML из Word и Google Docs — 2 000 000 знаков, 50 000 «<» и 100 000 узлов; пределы модели те же). Если в очищенном HTML есть что-то кроме `<p>` и `<br>` и вставка заменяет всё поле при неотключённом определении, поле становится редактором форматированного текста (раздел ниже), исходный формат — «Форматированный текст», а целевой — Markdown, если его не выбрали вручную. Если исходный формат HTML и вставка правит часть поля или HTML выбран вручную, в поле вставляется этот компактный HTML как исходный код и исходный формат закрепляется как HTML. Для вставки текстом страница сначала выбирает пригодный `text/plain` из буфера, затем `plain` из ответа `clean`. Для `<p>a<br>b</p><p>c</p>` это `a\nb\n\nc`. При отказе разбора можно вставить пригодный `text/plain`. Если ни одно представление не подходит, прежнее поле и его выделение сохраняются, причина появляется возле поля. Закрепление после вставки действует, пока правят часть поля: замена всего содержимого (`beforeinput` при выделении всего поля — набор, вставка, удаление) снимает его, и формат снова определяется по тексту. Ручной выбор формата так не снимается. Вставка идёт через `document.execCommand('insertText')`, чтобы работала отмена; без него — через `setRangeText`. До отправки в worker проверяется сырой HTML буфера — до 2 000 000 единиц UTF-16. У содержимого поля свой предел.
+
+-Очистка буфера и переход между редакторами применяются к тому полю и выделению, где началось действие. Ввод, начало IME, новый файл или смена формата отменяют ожидающее изменение. Если во время перехода между редакторами выбранный файл не удалось прочитать, сохраняются прежний формат и поле. Готовый результат можно скопировать, сообщение об ошибке файла остаётся возле поля.
++Очистка буфера и переход между редакторами применяются к тому полю и выделению, где началось действие. Ввод, начало IME, новый файл или смена формата отменяют ожидающее изменение. Если во время перехода между редакторами выбранный файл не удалось прочитать, сохраняются прежний формат и поле. Готовый результат можно скопировать, сообщение об ошибке файла остаётся возле поля. Потери из `clean` показываются только после принятой вставки. Смена цели и повторный вывод сохраняют каждую категорию один раз. Следующая правка исходного текста, включая отмену вставки, или принятый файл снимают сообщения прежней вставки.
+
+ Для проверки запоздалой вставки в DevTools поставьте условную точку останова в обработчике worker перед отправкой результата, с условием `operation === 'clean'`. Вставьте в пустое поле фразу с жирным словом. Пока worker остановлен, наберите другое слово и запомните положение курсора. После продолжения работы в поле остаются набранное слово, выбранный формат и позиция курсора. Повторите без ввода во время паузы: теперь вставка применяется, а системная отмена возвращает прежнее состояние.
+
+@@ -22,9 +22,9 @@
+
+ ## Форматированный текст
+
+-Форматированный текст — это текст с оформлением, каким его переносят через буфер обмена между документами, письмами и страницами. Это не файл RTF: веб-страница может читать и записывать в буфер только `text/html` и `text/plain`, а Google Docs, Word, Pages и почтовые программы принимают HTML из буфера как оформление. Модель та же, что у HTML: выход `rich` — `serialize(…, 'html')`, вход `rich` проходит `clean` и затем разбор HTML.
++Форматированный текст — это текст с оформлением, каким его переносят через буфер обмена между документами, письмами и страницами. Это не файл RTF: веб-страница может читать и записывать в буфер только `text/html` и `text/plain`, а Google Docs, Word, Pages и почтовые программы принимают HTML из буфера как оформление. Модель та же, что у HTML: выход `rich` — `serialize(…, 'html')`, при `cast` вход `rich` разбирается из разметки редактора, и предупреждения о потерях возвращаются вместе с результатом.
+
+-Вход — редактор `#text-editor` (`div.source.rich` с `contenteditable`, `role="textbox"`, `aria-multiline`), который заменяет textarea, пока выбран этот формат; одновременно видно только одно поле. Вставка в редактор всегда перехватывается: `text/html` очищается через `clean` и вставляется `execCommand('insertHTML')`, чтобы работала отмена; без структурного HTML вставляется `text/plain` через `insertText`. Если такая вставка заменяет всё содержимое и формат не выбран вручную, редактор уступает место textarea, а исходный формат снова определяется по тексту: так поверх форматированного текста можно вставить Markdown. Перетаскивание в редактор отключено, поэтому в него не попадают чужие стили и изображения. Набор и сочетания клавиш редактора (`⌘B`, `⌘I`) дают обычный HTML, который проходит тот же разбор. Длина для предела 30 000 считается по видимому тексту редактора; после `clean` HTML проверяется пределами модели. Опустевший редактор возвращает textarea и умолчания Markdown → HTML.
++Вход — редактор `#text-editor` (`div.source.rich` с `contenteditable`, `role="textbox"`, `aria-multiline`), который заменяет textarea, пока выбран этот формат; одновременно видно только одно поле. Вставка в редактор всегда перехватывается: `text/html` очищается через `clean` и вставляется `execCommand('insertHTML')`, чтобы работала отмена; без структурного HTML вставляется пригодный `text/plain` из буфера или `plain` из очистки через `insertText`. Если такая вставка заменяет всё содержимое и формат не выбран вручную, редактор уступает место textarea, а исходный формат снова определяется по тексту: так поверх форматированного текста можно вставить Markdown. Перетаскивание в редактор отключено, поэтому в него не попадают чужие стили и изображения. Набор и сочетания клавиш редактора (`⌘B`, `⌘I`) дают обычный HTML, который проходит тот же разбор. Предел в 30 000 единиц UTF-16 относится к `editor.textContent.length`. У `<p>a<br>b</p>` длина 2, а у `<pre>a\nb</pre>` с буквальным переводом строки — 3. Отдельно действуют предел сырой разметки и бюджет модели. Опустевший редактор возвращает textarea и умолчания Markdown → HTML.
+
+ Ручное переключение исходного формата между форматированным текстом и текстовыми форматами переводит содержимое, а не перечитывает его: текст из textarea преобразуется из прежнего формата в HTML и показывается в редакторе, содержимое редактора — в выбранный формат и ставится в textarea. Если преобразование не удалось, select возвращается к прежнему формату. Переключение между обычным текстом, Markdown и HTML только меняет правила чтения того же текста.
+
+@@ -122,11 +122,11 @@
+
+ ## Ограничения и обработка
+
+-- Вход: 1–30 000 единиц UTF-16, включая пробельный текст. U+0000 и непарные surrogates отклоняются.
++- Пустое поле остаётся в состоянии `empty`. Публичные `cast` и `clean` принимают пустую строку. Предел обычного входа и текста rich-редактора — 30 000 единиц UTF-16, включая пробелы. U+0000 и непарные суррогаты отклоняются.
+ - HTML: до 2000 буквальных `<`, до 5000 узлов, глубина исходного HTML до 64 и смысловой структуры до 16.
+ - Результат: до 150 000 единиц UTF-16; превышение вызывает ошибку без обрезания.
+ - Текст можно взять из файла: «выбрать файл» у заголовка поля или перетаскивание на колонку, в том числе на редактор форматированного текста, общим `textFiles` ([общая часть](shared.md#общие-помощники)). Файл всегда попадает в обычное поле: форматированный текст из файла не прочитать. У `.md` и `.markdown` формат «Из» становится Markdown, у `.html` и `.htm` — HTML, как выбранный в списке, и формат «В» следует ему, если его не выбирали; остальные файлы определяются по тексту.
+-- Вставка не отклоняется и не обрезается, maxlength нет. Поле длиннее предела сразу, без паузы набора, получает ошибку длины в `#text-error` и `aria-invalid`: результат к этому моменту уже недействителен.
++- Обычный текст можно ввести и вставить целиком, у полей нет `maxlength`. Поле длиннее предела сразу, без паузы набора, получает ошибку длины в `#text-error` и `aria-invalid`: результат к этому моменту уже недействителен.
+ - Преобразование идёт в worker с дедлайном 10 с; объём ограничен пределами выше.
+
+ Ограничения объясняются при ошибке, а не постоянными счётчиками в форме. Ошибка длины — «Текст длиннее 30 000 знаков. Разделите его на части.», результата — «Результат длиннее 150 000 знаков. Разделите текст на части.»; что эмодзи могут считаться за два, говорит FAQ.

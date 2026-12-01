@@ -1,62 +1,49 @@
-# polymark.rs
+# Polymark
 
-Переводит текст между обычным текстом, Markdown, HTML, форматированным текстом из буфера обмена и Telegram MarkdownV2. Все форматы проходят через одну модель документа, поэтому любая пара форматов работает одинаково, а то, что целевой формат выразить не может, попадает в предупреждения, а не пропадает молча.
+Polymark переводит текст между обычным текстом, Markdown, HTML, форматированным текстом редактора и Telegram MarkdownV2. Полезняшка «Текст» на simonenko.su использует этот движок в Web Worker. Все преобразования выполняются локально.
 
-## Установка
+## JavaScript
 
-Rust:
-
-```bash
-cargo add polymark-core
-```
-
-JavaScript:
-
-```bash
-pnpm add @meritt/polymark-wasm
-```
-
-Swift:
-
-```swift
-.package(url: "https://github.com/meritt/polymark.rs", exact: "0.1.0")
-```
-
-## Использование
-
-Rust:
-
-```rust
-use polymark_core::{Input, Output, transform};
-
-let converted = transform("**Жирный**", Input::Markdown, Output::Html)?; // result: "<p><strong>Жирный</strong></p>"
-```
-
-JavaScript:
+Установите точную версию пакета командой `pnpm add --save-exact @meritt/polymark-wasm@0.2.0`. Поставляемые файлы `polymark.js` и `polymark.wasm` можно разместить на своём сайте. Клиент загружает и компилирует бинарник один раз. Для Worker можно передать уже скомпилированный модуль через `postMessage`.
 
 ```js
 import { load } from '@meritt/polymark-wasm';
 
-const polymark = await load();
-polymark.transform('**Жирный**', 'markdown', 'html');
+const module = await WebAssembly.compileStreaming(fetch('/js/text/polymark.wasm'));
+const p = await load(module);
+
+p.cast('**Жирный**', 'markdown', 'html');
 // { result: '<p><strong>Жирный</strong></p>', warnings: {} }
-polymark.transform('<table><tr><td>a</td></tr></table>', 'html', 'telegram');
-// { result: '```\na\n```', warnings: { tableCode: 1 } }
-polymark.clean('<p style="color:red"><b>Жирный</b> текст</p><script>x()</script>');
-// { result: '<p><strong>Жирный</strong> текст</p>' }
+
+p.clean('<p>a<br>b</p><p>c</p>');
+// { result: '<p>a<br>b</p>\n<p>c</p>', plain: 'a\nb\n\nc', warnings: {} }
 ```
 
-Swift:
+`load` сверяет версии JS и Wasm. Строка `p.version` позволяет странице проверить версию комплекта. Методы экземпляра работают синхронно. Для результата `rich` и для любой очистки поле `plain` содержит текстовое представление. Счётчики в `warnings` описывают потери исходного документа и выбранного формата. Пустой ввод допустим.
+
+Имена входных форматов — `plain`, `markdown`, `html`, `rich`. На выходе доступен также `telegram`. При отказе JavaScript бросает `Error` со строковым `code`. Например, неизвестное имя формата даёт `format`, а неверный тип аргумента — `invalid_argument`. После ошибки ввода можно продолжать на том же экземпляре. Условия отказов и лимиты приведены в [описании архитектуры](docs/architecture.md).
+
+## Rust
+
+Добавьте библиотеку командой `cargo add polymark-core@0.2.0`.
+
+```rust
+use polymark_core::{Input, Output, cast};
+
+let report = cast("**текст**", Input::Markdown, Output::Html)?;
+assert_eq!(report.result, "<p><strong>текст</strong></p>");
+```
+
+## Swift
+
+Добавьте пакет `.package(url: "https://github.com/meritt/polymark.rs", exact: "0.2.0")` и продукт `Polymark`. XCFramework поддерживает macOS 27.0 на arm64 и x86_64.
 
 ```swift
 import Polymark
 
-let converted = try Polymark.transform("**Жирный**", from: .markdown, to: .html) // result: "<p><strong>Жирный</strong></p>"
+let report = try Polymark.cast("**текст**", from: .markdown, to: .html)
+let paste = try Polymark.clean("<p>a<br>b</p>")
 ```
-
-Форматы на входе: `plain`, `markdown`, `html`, `rich`; на выходе к ним добавляется `telegram`.
-
-Отказ — код ошибки: `length`, `unicode`, `structure`, `table`, `htmlLimit`, `representation`, `output`, `unsupported`, `format`. JavaScript возвращает его в `{ error }`, Swift бросает `PolymarkError`, Rust возвращает `Failure`. Неверные аргументы дают `invalid_argument`.
 
 ## Автор
 

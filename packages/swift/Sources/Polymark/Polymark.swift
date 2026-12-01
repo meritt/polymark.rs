@@ -2,63 +2,59 @@ import Foundation
 import PolymarkFFI
 
 public enum Polymark {
-    public static let version = String(cString: polymark_version())
+    private static let expectedVersion = "0.2.0"
+    private static let binaryVersion = polymark_version().map { String(cString: $0) }
 
-    public static func transform(_ text: String, from: Format, to: Format) throws(PolymarkError) -> Converted {
-        let input = Array(text.utf8)
-        let json = try report { out in
-            input.withUnsafeBufferPointer { input in
-                polymark_transform(input.baseAddress, input.count, from.rawValue, to.rawValue, out)
-            }
-        }
-        return try decode(Converted.self, json)
+    public static var version: String {
+        get throws(PolymarkError) { try checkedVersion(binaryVersion) }
     }
 
-    public static func clean(_ html: String) throws(PolymarkError) -> String {
-        let input = Array(html.utf8)
-        let json = try report { out in
-            input.withUnsafeBufferPointer { input in
-                polymark_clean(input.baseAddress, input.count, out)
-            }
-        }
-        return try decode(Cleaned.self, json).result
+    static func checkedVersion(_ actual: String?) throws(PolymarkError) -> String {
+        guard let actual, actual == expectedVersion else { throw .version }
+        return actual
     }
 
-    private static func report(_ call: (UnsafeMutablePointer<polymark_report>) -> Void) throws(PolymarkError) -> Data {
+    public static func cast(_ text: String, from: Input, to: Output) throws(PolymarkError) -> Converted {
+        try report(text) { input, count, out in
+            polymark_cast(input, count, from.rawValue, to.rawValue, out)
+        }
+    }
+
+    public static func clean(_ html: String) throws(PolymarkError) -> Cleaned {
+        try report(html, polymark_clean)
+    }
+
+    private static func report<T: Decodable>(
+        _ text: String,
+        _ call: (UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<polymark_report>) -> Void
+    ) throws(PolymarkError) -> T {
+        _ = try version
+        var input = text
         var out = polymark_report()
-        call(&out)
+        input.withUTF8 { bytes in call(bytes.baseAddress, bytes.count, &out) }
         defer { polymark_report_free(&out) }
         switch out.status {
         case UInt32(POLYMARK_OK):
-            return Data(UnsafeBufferPointer(start: out.data, count: out.len))
-        case UInt32(POLYMARK_INVALID_UTF8):
-            throw PolymarkError(code: "invalid_utf8")
-        case UInt32(POLYMARK_INVALID_ARGUMENT):
-            throw PolymarkError(code: "invalid_argument")
-        default:
-            throw PolymarkError(code: "internal")
-        }
-    }
-
-    private static func decode<T: Decodable>(_ type: T.Type, _ json: Data) throws(PolymarkError) -> T {
-        let decoder = JSONDecoder()
-        if let failure = try? decoder.decode(Failure.self, from: json) {
-            throw PolymarkError(code: failure.error)
-        }
-        do {
-            return try decoder.decode(type, from: json)
-        } catch {
-            throw PolymarkError(code: "internal")
+            guard let data = out.data, out.len > 0 else { throw .internal }
+            let json = Data(bytes: data, count: out.len)
+            guard let report = try? JSONDecoder().decode(Report<T>.self, from: json) else { throw .internal }
+            switch report {
+            case .success(let value): return value
+            case .failure(let error): throw error
+            }
+        case UInt32(POLYMARK_INVALID_UTF8): throw .unicode
+        case UInt32(POLYMARK_INVALID_ARGUMENT): throw .invalidArgument
+        default: throw .internal
         }
     }
 }
 
-public enum Format: UInt32, CaseIterable, Sendable {
-    case plain
-    case markdown
-    case html
-    case rich
-    case telegram
+public enum Input: UInt32, CaseIterable, Sendable {
+    case plain, markdown, html, rich
+}
+
+public enum Output: UInt32, CaseIterable, Sendable {
+    case plain, markdown, html, rich, telegram
 }
 
 public struct Converted: Decodable, Equatable, Sendable {
@@ -67,14 +63,34 @@ public struct Converted: Decodable, Equatable, Sendable {
     public let warnings: [String: Int]
 }
 
-public struct PolymarkError: Error, Equatable, Sendable {
-    public let code: String
+public struct Cleaned: Decodable, Equatable, Sendable {
+    public let result: String
+    public let plain: String
+    public let warnings: [String: Int]
 }
 
-private struct Cleaned: Decodable {
-    let result: String
+public enum PolymarkError: String, Error, Decodable, Sendable {
+    case tooLarge = "too_large"
+    case tooComplex = "too_complex"
+    case htmlLimit, table, output, unicode, format
+    case invalidArgument = "invalid_argument"
+    case representation, unsupported, version, `internal`
+
+    public var code: String { rawValue }
 }
 
-private struct Failure: Decodable {
-    let error: String
+private enum Report<T: Decodable>: Decodable {
+    case success(T)
+    case failure(PolymarkError)
+
+    private enum CodingKeys: String, CodingKey { case error }
+
+    init(from decoder: any Decoder) throws {
+        let keys = try decoder.container(keyedBy: CodingKeys.self)
+        if keys.contains(.error) {
+            self = .failure(try keys.decode(PolymarkError.self, forKey: .error))
+        } else {
+            self = .success(try T(from: decoder))
+        }
+    }
 }

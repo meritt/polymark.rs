@@ -4,6 +4,10 @@ pub fn utf16_len(value: &str) -> usize {
     value.chars().map(char::len_utf16).sum()
 }
 
+pub fn line_feeds(value: &str) -> String {
+    value.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 pub fn is_space(char: char) -> bool {
     matches!(
         char,
