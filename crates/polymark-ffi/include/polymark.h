@@ -32,11 +32,11 @@ typedef struct polymark_report {
 extern "C" {
 #endif // __cplusplus
 
-void polymark_transform(const uint8_t *input,
-                        size_t input_len,
-                        uint32_t from,
-                        uint32_t to,
-                        struct polymark_report *out);
+void polymark_cast(const uint8_t *input,
+                   size_t input_len,
+                   uint32_t from,
+                   uint32_t to,
+                   struct polymark_report *out);
 
 void polymark_clean(const uint8_t *input, size_t input_len, struct polymark_report *out);
 

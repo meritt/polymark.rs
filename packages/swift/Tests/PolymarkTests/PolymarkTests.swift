@@ -15,21 +15,23 @@ private struct Case: Decodable {
     let from: String?
     let to: String?
     let input: String
+    let prefix: String?
+    let suffix: String?
     let repeatCount: Int?
     let want: Want
     enum CodingKeys: String, CodingKey {
-        case name, from, to, input, want
+        case name, from, to, input, prefix, suffix, want
         case repeatCount = "repeat"
     }
 
     var text: String {
-        String(repeating: input, count: repeatCount ?? 1)
+        (prefix ?? "") + String(repeating: input, count: repeatCount ?? 1) + (suffix ?? "")
     }
 }
 
 private struct Corpus: Decodable {
     let format: Int
-    let transform: [Case]
+    let cast: [Case]
     let clean: [Case]
 }
 
@@ -45,26 +47,23 @@ private let corpusURL: URL = {
 
 private func loadCorpus() throws -> Corpus {
     let corpus = try JSONDecoder().decode(Corpus.self, from: Data(contentsOf: corpusURL))
-    #expect(corpus.format == 1)
+    #expect(corpus.format == 2)
     return corpus
 }
 
-private func format(_ name: String?) -> Format? {
-    Format.allCases.first { "\($0)" == name }
-}
-
-@Test func transformCorpusCases() throws {
-    let cases = try loadCorpus().transform
+@Test func castCorpusCases() throws {
+    let cases = try loadCorpus().cast
     #expect(!cases.isEmpty)
     for c in cases {
-        let from = try #require(format(c.from), "\(c.name)")
-        let to = try #require(format(c.to), "\(c.name)")
+        let from = try #require(Input.allCases.first { String(describing: $0) == c.from }, "\(c.name)")
+        let to = try #require(Output.allCases.first { String(describing: $0) == c.to }, "\(c.name)")
         let want = c.want
         do {
-            let converted = try Polymark.transform(c.text, from: from, to: to)
-            let expected = Converted(result: want.result ?? "", plain: want.plain, warnings: want.warnings ?? [:])
+            let converted = try Polymark.cast(c.text, from: from, to: to)
             #expect(want.error == nil, "\(c.name)")
-            #expect(converted == expected, "\(c.name)")
+            #expect(converted.result == want.result, "\(c.name)")
+            #expect(converted.plain == want.plain, "\(c.name)")
+            #expect(converted.warnings == want.warnings, "\(c.name)")
         } catch {
             #expect(error.code == want.error, "\(c.name)")
         }
@@ -76,17 +75,18 @@ private func format(_ name: String?) -> Format? {
     #expect(!cases.isEmpty)
     for c in cases {
         do {
-            #expect(try Polymark.clean(c.text) == c.want.result, "\(c.name)")
+            let cleaned = try Polymark.clean(c.text)
+            #expect(c.want.error == nil, "\(c.name)")
+            #expect(cleaned.result == c.want.result, "\(c.name)")
+            #expect(cleaned.plain == c.want.plain, "\(c.name)")
+            #expect(cleaned.warnings == c.want.warnings, "\(c.name)")
         } catch {
             #expect(error.code == c.want.error, "\(c.name)")
         }
     }
 }
 
-@Test func reportsTheVersion() {
-    #expect(!Polymark.version.isEmpty)
-}
-
-@Test func refusesAnOutputAsInput() {
-    #expect(throws: PolymarkError(code: "invalid_argument")) { try Polymark.transform("a", from: .telegram, to: .html) }
+@Test func checksTheVersionOfTheLinkedLibrary() {
+    #expect(throws: Never.self) { try Polymark.version }
+    #expect(throws: PolymarkError.version) { try Polymark.checkedVersion("0.1.0") }
 }

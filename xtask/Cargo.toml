@@ -12,6 +12,7 @@ publish.workspace = true
 [dependencies]
 cbindgen.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -1,5 +1,5 @@
 use crate::chars::{is_blank, is_space, squeeze, trim, utf16_len};
-use crate::model::{Kind, Node, Warnings, prose, segments_mut, visible};
+use crate::model::{Failure, Kind, MAX_NODES, Node, Result, Warnings, check, prose, segments_mut, visible};
 
 type Test = fn(char) -> bool;
 
@@ -53,45 +53,29 @@ pub fn clean_plain(value: &str) -> String {
     result
 }
 
-pub fn plain_tree(value: &str, warnings: &mut Warnings) -> Node {
+pub fn plain_tree(value: &str, warnings: &mut Warnings) -> Result<Node> {
     if value.starts_with('\n') || value.ends_with('\n') {
         warnings.count("edges");
     }
 
     let inner = value.trim_matches('\n');
     let mut children = Vec::new();
+    let mut size = 1;
 
-    for part in split_blank(inner) {
+    for part in inner.split("\n\n") {
         if !is_blank(part) {
-            children.push(Node::paragraph(prose(part)));
-        }
-    }
-
-    Node::parent(Kind::Document, children)
-}
-
-fn split_blank(value: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let bytes = value.as_bytes();
-    let mut index = 0;
-
-    while index < bytes.len() {
-        if bytes[index] == b'\n' && bytes.get(index + 1) == Some(&b'\n') {
-            parts.push(&value[start..index]);
-
-            while index < bytes.len() && bytes[index] == b'\n' {
-                index += 1;
+            let paragraph = Node::paragraph(prose(part));
+            size += 1 + paragraph.children.len();
+            if size > MAX_NODES {
+                return Err(Failure::Structure);
             }
-
-            start = index;
-        } else {
-            index += 1;
+            children.push(paragraph);
         }
     }
 
-    parts.push(&value[start..]);
-    parts
+    let tree = Node::parent(Kind::Document, children);
+    check(&tree)?;
+    Ok(tree)
 }
 
 pub fn link_title(value: &str) -> String {

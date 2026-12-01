@@ -5,7 +5,7 @@ use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEn
 
 use crate::chars::is_space;
 use crate::clean::{link_title, url};
-use crate::model::{Failure, Kind, Node, Result, Warnings, blocks, check, language, prose, table, visible};
+use crate::model::{Failure, Kind, MAX_NODES, Node, Result, Warnings, blocks, check, language, prose, table, visible};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -47,7 +47,7 @@ impl<'a> Reader<'a> {
     fn grow(&mut self) -> Result<()> {
         self.size += 1;
 
-        if self.size > 5000 || self.stack.len() > 24 {
+        if self.size > MAX_NODES || self.stack.len() > 24 {
             return Err(Failure::Structure);
         }
 

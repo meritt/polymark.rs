@@ -1,6 +1,6 @@
 {
-  "format": 1,
-  "transform": [
+  "format": 2,
+  "cast": [
     {
       "name": "markdown to html keeps marks and links",
       "from": "markdown",
@@ -180,14 +180,14 @@
       "from": "rich",
       "to": "plain",
       "input": "<b>a</b><script>x</script>",
-      "want": { "result": "a", "warnings": { "formatting": 1 } }
+      "want": { "result": "a", "warnings": { "active": 1, "formatting": 1 } }
     },
     {
       "name": "rich to markdown drops styling",
       "from": "rich",
       "to": "markdown",
       "input": "x <span style=\"color:red\">y</span> <u>z</u>",
-      "want": { "result": "x y z", "warnings": {} }
+      "want": { "result": "x y z", "warnings": { "attributes": 1, "elements": 1 } }
     },
     {
       "name": "rich to html",
@@ -215,7 +215,7 @@
       "from": "plain",
       "to": "html",
       "input": "",
-      "want": { "error": "length" }
+      "want": { "result": "", "warnings": {} }
     },
     {
       "name": "text longer than the limit",
@@ -223,7 +223,7 @@
       "to": "plain",
       "input": "a",
       "repeat": 30001,
-      "want": { "error": "length" }
+      "want": { "error": "too_large" }
     },
     {
       "name": "NUL in text",
@@ -238,7 +238,7 @@
       "to": "plain",
       "input": "<blockquote>a",
       "repeat": 20,
-      "want": { "error": "structure" }
+      "want": { "error": "too_complex" }
     },
     {
       "name": "html with more tags than the limit",
@@ -254,18 +254,185 @@
       "to": "plain",
       "input": "|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|a|\n|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-|",
       "want": { "error": "table" }
+    },
+    {
+      "name": "plain to html escapes text and keeps paragraphs",
+      "from": "plain",
+      "to": "html",
+      "input": "a < b\n\nc & d",
+      "want": { "result": "<p>a &lt; b</p>\n<p>c &amp; d</p>", "warnings": {} }
+    },
+    {
+      "name": "plain model stops at its node budget",
+      "from": "plain",
+      "to": "html",
+      "input": "a\n\n",
+      "repeat": 2500,
+      "want": { "error": "too_complex" }
+    },
+    {
+      "name": "rich to markdown preserves marks in link labels and in other paragraphs",
+      "from": "rich",
+      "to": "markdown",
+      "input": "<p><a href=\"https://example.org\"><strong>https://example.org</strong></a></p><p><em>важно</em></p>",
+      "want": { "result": "[**https://example.org**](https://example.org)\n\n*важно*", "warnings": {} }
+    },
+    {
+      "name": "html to markdown can shorten a plain URL label",
+      "from": "html",
+      "to": "markdown",
+      "input": "<p><a href=\"https://example.org\">https://example.org</a></p>",
+      "want": { "result": "https://example.org", "warnings": {} }
+    },
+    {
+      "name": "empty rich has both representations",
+      "from": "rich",
+      "to": "rich",
+      "input": "",
+      "want": { "result": "", "plain": "", "warnings": {} }
+    },
+    {
+      "name": "rich visible limit counts decoded spaces before cleaning",
+      "from": "rich",
+      "to": "plain",
+      "prefix": "<p>",
+      "input": "&#32;",
+      "repeat": 29999,
+      "suffix": "</p><br><p>x</p>",
+      "want": { "result": "x", "warnings": {} }
+    },
+    {
+      "name": "rich visible limit counts supplementary characters as two",
+      "from": "rich",
+      "to": "plain",
+      "prefix": "<p>",
+      "input": "&#32;",
+      "repeat": 29999,
+      "suffix": "😀</p>",
+      "want": { "error": "too_large" }
+    },
+    {
+      "name": "rich visible limit counts a literal line feed",
+      "from": "rich",
+      "to": "plain",
+      "prefix": "<p>",
+      "input": " ",
+      "repeat": 29999,
+      "suffix": "\nx</p>",
+      "want": { "error": "too_large" }
+    },
+    {
+      "name": "rich input reports source and destination losses once",
+      "from": "rich",
+      "to": "plain",
+      "input": "<p><b>Встреча</b> <img src=\"plan.png\" alt=\"схема\"> завтра</p>",
+      "want": { "result": "Встреча схема завтра", "warnings": { "attributes": 1, "images": 1, "formatting": 1 } }
+    },
+    {
+      "name": "rich reads carriage return references as line feeds",
+      "from": "rich",
+      "to": "plain",
+      "input": "<pre>a&#13;&#10;b&#13;c</pre>",
+      "want": { "result": "a\nb\nc", "warnings": {} }
+    },
+    {
+      "name": "html keeps a byte order mark after a tag and drops a leading one",
+      "from": "html",
+      "to": "plain",
+      "input": "\ufeff<p>\ufeffa</p><pre>\ufeffb</pre>",
+      "want": { "result": "\ufeffa\n\n\ufeffb", "warnings": { "bom": 2 } }
+    },
+    {
+      "name": "rich to markdown keeps code with carriage return references",
+      "from": "rich",
+      "to": "markdown",
+      "input": "<pre>a&#13;&#10;b&#13;c</pre>",
+      "want": { "result": "```\na\nb\nc\n```", "warnings": { "codeBoundary": 1 } }
+    },
+    {
+      "name": "rich to html splits paragraphs at breaks inside marks",
+      "from": "rich",
+      "to": "html",
+      "input": "<b>a<br></b><br>b",
+      "want": { "result": "<p><strong>a</strong></p>\n<p>b</p>", "warnings": { "emphasis": 1 } }
+    },
+    {
+      "name": "html to html splits paragraphs at breaks inside marks",
+      "from": "html",
+      "to": "html",
+      "input": "<b>a<br></b><br>b",
+      "want": { "result": "<p><strong>a</strong></p>\n<p>b</p>", "warnings": { "emphasis": 1 } }
+    },
+    {
+      "name": "rich to telegram unwraps a list item outside its list",
+      "from": "rich",
+      "to": "telegram",
+      "input": "<ul><li>a<section><li>b</li></section></li></ul>",
+      "want": { "result": "\\- a\n  b", "warnings": { "containers": 1 } }
+    },
+    {
+      "name": "rich to markdown keeps the inner of two nested links",
+      "from": "rich",
+      "to": "markdown",
+      "input": "<a href=\"https://a.example\">x<table><a href=\"https://b.example\">y",
+      "want": { "result": "[x](https://a.example)[y](https://b.example)", "warnings": {} }
+    },
+    {
+      "name": "html to html accepts markup-like script text",
+      "from": "html",
+      "to": "html",
+      "input": "if(i<n){x = a[i] + 1; y = f(x);} ",
+      "prefix": "<p>x</p><script>",
+      "suffix": "</script><p>y</p>",
+      "repeat": 800,
+      "want": { "result": "<p>x</p>\n<p>y</p>", "warnings": { "active": 1 } }
+    },
+    {
+      "name": "html to html accepts markup-like comment text",
+      "from": "html",
+      "to": "html",
+      "input": "see <b and some text here ",
+      "prefix": "<p>x</p><!-- ",
+      "suffix": "--><p>y</p>",
+      "repeat": 1000,
+      "want": { "result": "<p>x</p>\n<p>y</p>", "warnings": { "comments": 1 } }
     }
   ],
   "clean": [
     {
+      "name": "splits paragraphs at breaks inside marks",
+      "input": "<b>a<br></b><br>b",
+      "want": { "result": "<p><strong>a</strong></p>\n<p>b</p>", "plain": "a\n\nb", "warnings": { "emphasis": 1 } }
+    },
+    {
       "name": "drops styling, wrappers and scripts",
       "input": "<p style=\"color:red\">a<span>b</span></p><script>x</script>",
-      "want": { "result": "<p>ab</p>" }
+      "want": { "result": "<p>ab</p>", "plain": "ab", "warnings": { "attributes": 1, "active": 1 } }
     },
     {
       "name": "keeps headings and tables",
       "input": "<div><h3>t</h3><table><tr><td>1</td></tr></table></div>",
-      "want": { "result": "<h3>t</h3>\n<table>\n<tbody>\n<tr><td>1</td></tr>\n</tbody>\n</table>" }
+      "want": { "result": "<h3>t</h3>\n<table>\n<tbody>\n<tr><td>1</td></tr>\n</tbody>\n</table>", "plain": "t\n\n1", "warnings": {} }
+    },
+    {
+      "name": "empty clipboard fragment",
+      "input": "",
+      "want": { "result": "", "plain": "", "warnings": {} }
+    },
+    {
+      "name": "clean keeps distinct line and paragraph breaks",
+      "input": "<p>a<br>b</p><p>c</p>",
+      "want": { "result": "<p>a<br>b</p>\n<p>c</p>", "plain": "a\nb\n\nc", "warnings": {} }
+    },
+    {
+      "name": "clean reports replacement of an image by its caption",
+      "input": "<p>Встреча <img src=\"plan.png\" alt=\"схема\"> завтра</p>",
+      "want": { "result": "<p>Встреча схема завтра</p>", "plain": "Встреча схема завтра", "warnings": { "images": 1, "attributes": 1 } }
+    },
+    {
+      "name": "NUL in clipboard HTML",
+      "input": "<p>a\u0000b</p>",
+      "want": { "error": "unicode" }
     }
   ]
 }

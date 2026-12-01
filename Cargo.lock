@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "polymark-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "html5ever",
  "pulldown-cmark",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "polymark-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "polymark-core",
 ]
@@ -538,10 +538,11 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cbindgen",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -9,7 +9,8 @@ authors.workspace = true
 repository.workspace = true
 keywords = ["markdown", "html", "telegram", "converter", "text"]
 categories = ["text-processing", "parser-implementations"]
-include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
+readme = "README.md"
+include = ["src/**/*.rs", "Cargo.toml", "LICENSE", "README.md"]
 
 [dependencies]
 html5ever.workspace = true

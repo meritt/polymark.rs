@@ -51,8 +51,21 @@ fn contained(report: impl FnOnce() -> String) -> (u32, Option<String>) {
 }
 
 /// # Safety
-/// `out` is null or points to a writable `polymark_report`.
-unsafe fn answer(out: *mut polymark_report, status: u32, report: Option<String>) {
+/// `input` and `input_len` as for `text`; `out` is null or points to a writable
+/// `polymark_report`.
+unsafe fn answer(
+    input: *const u8,
+    input_len: usize,
+    out: *mut polymark_report,
+    operation: impl FnOnce(&str) -> (u32, Option<String>),
+) {
+    // SAFETY: forwarded from the caller.
+    let (status, report) = unsafe { text(input, input_len) }.map_or((POLYMARK_INVALID_UTF8, None), operation);
+
+    if out.is_null() {
+        return;
+    }
+
     let mut result = polymark_report { status, data: ptr::null_mut(), len: 0 };
 
     if let Some(report) = report {
@@ -62,55 +75,39 @@ unsafe fn answer(out: *mut polymark_report, status: u32, report: Option<String>)
         result.data = Box::into_raw(bytes).cast::<u8>();
     }
 
-    if !out.is_null() {
-        // SAFETY: the caller passes a writable `polymark_report`.
-        unsafe { out.write(result) };
-    }
+    // SAFETY: the caller passes a writable `polymark_report`.
+    unsafe { out.write(result) };
 }
 
 /// # Safety
 /// `input` is null with `input_len` zero, or points to `input_len` readable
 /// bytes; `out` points to a writable `polymark_report`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn polymark_transform(
+pub unsafe extern "C" fn polymark_cast(
     input: *const u8,
     input_len: usize,
     from: u32,
     to: u32,
     out: *mut polymark_report,
 ) {
-    let from = INPUTS.get(from as usize);
-    let to = OUTPUTS.get(to as usize);
+    let formats = INPUTS.get(from as usize).zip(OUTPUTS.get(to as usize));
 
     // SAFETY: forwarded from the caller.
-    match (unsafe { text(input, input_len) }, from, to) {
-        // SAFETY: forwarded from the caller.
-        (None, ..) => unsafe { answer(out, POLYMARK_INVALID_UTF8, None) },
-        (Some(source), Some(from), Some(to)) => {
-            let (status, report) = contained(|| polymark_core::report(&polymark_core::transform(source, *from, *to)));
-
-            // SAFETY: forwarded from the caller.
-            unsafe { answer(out, status, report) };
-        }
-        // SAFETY: forwarded from the caller.
-        _ => unsafe { answer(out, POLYMARK_INVALID_ARGUMENT, None) },
+    unsafe {
+        answer(input, input_len, out, |source| match formats {
+            Some((from, to)) => contained(|| polymark_core::report(&polymark_core::cast(source, *from, *to))),
+            None => (POLYMARK_INVALID_ARGUMENT, None),
+        });
     }
 }
 
 /// # Safety
-/// As for `polymark_transform`.
+/// As for `polymark_cast`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn polymark_clean(input: *const u8, input_len: usize, out: *mut polymark_report) {
     // SAFETY: forwarded from the caller.
-    match unsafe { text(input, input_len) } {
-        // SAFETY: forwarded from the caller.
-        None => unsafe { answer(out, POLYMARK_INVALID_UTF8, None) },
-        Some(source) => {
-            let (status, report) = contained(|| polymark_core::report_clean(&polymark_core::clean(source)));
-
-            // SAFETY: forwarded from the caller.
-            unsafe { answer(out, status, report) };
-        }
+    unsafe {
+        answer(input, input_len, out, |source| contained(|| polymark_core::report(&polymark_core::clean(source))));
     }
 }
 
@@ -143,12 +140,16 @@ pub extern "C" fn polymark_version() -> *const c_char {
     VERSION.as_ptr()
 }
 
+fn buffer(len: usize) -> Option<Layout> {
+    Layout::from_size_align(len, align_of::<polymark_report>()).ok().filter(|layout| layout.size() > 0)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn polymark_alloc(len: usize) -> *mut u8 {
-    match Layout::array::<u8>(len) {
-        // SAFETY: the layout is valid and not zero-sized.
-        Ok(layout) if len > 0 => unsafe { alloc(layout) },
-        _ => ptr::null_mut(),
+    match buffer(len) {
+        // SAFETY: `buffer` returns no zero-sized layout.
+        Some(layout) => unsafe { alloc(layout) },
+        None => ptr::null_mut(),
     }
 }
 
@@ -156,8 +157,8 @@ pub extern "C" fn polymark_alloc(len: usize) -> *mut u8 {
 /// `p` is null or came from `polymark_alloc(len)` and has not been released.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn polymark_dealloc(p: *mut u8, len: usize) {
-    if let (false, Ok(layout)) = (p.is_null(), Layout::array::<u8>(len))
-        && len > 0
+    if let Some(layout) = buffer(len)
+        && !p.is_null()
     {
         // SAFETY: `p` came from `polymark_alloc` with this layout.
         unsafe { dealloc(p, layout) };
@@ -172,16 +173,16 @@ mod tests {
         let mut out = polymark_report { status: 9, data: ptr::null_mut(), len: 0 };
 
         // SAFETY: the text and `out` are valid for the call.
-        unsafe { polymark_transform(text.as_ptr(), text.len(), from, to, &raw mut out) };
+        unsafe { polymark_cast(text.as_ptr(), text.len(), from, to, &raw mut out) };
 
         let report = if out.data.is_null() {
             String::new()
         } else {
-            // SAFETY: `polymark_transform` wrote `len` bytes at `data`.
+            // SAFETY: `polymark_cast` wrote `len` bytes at `data`.
             String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(out.data, out.len) }).into_owned()
         };
 
-        // SAFETY: `out` was written by `polymark_transform`.
+        // SAFETY: `out` was written by `polymark_cast`.
         unsafe { polymark_report_free(&raw mut out) };
         (out.status, report)
     }
@@ -194,6 +195,23 @@ mod tests {
         );
         assert_eq!(run(&[0xff], 0, 0).0, POLYMARK_INVALID_UTF8);
         assert_eq!(run(b"a", 0, 9).0, POLYMARK_INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn caller_allocates_and_releases_the_report() {
+        let size = size_of::<polymark_report>();
+        #[expect(clippy::cast_ptr_alignment, reason = "the ABI allocator guarantees report alignment")]
+        let out = polymark_alloc(size).cast::<polymark_report>();
+        assert!(!out.is_null() && out.is_aligned());
+        // SAFETY: `out` has the report layout and each allocation is released once.
+        unsafe {
+            polymark_clean(ptr::null(), 0, out);
+            assert_eq!((*out).status, POLYMARK_OK);
+            assert!(!(*out).data.is_null() && (*out).len > 0);
+            polymark_report_free(out);
+            assert!((*out).data.is_null() && (*out).len == 0);
+            polymark_dealloc(out.cast(), size);
+        }
     }
 
     #[test]

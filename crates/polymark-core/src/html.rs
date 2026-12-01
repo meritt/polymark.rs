@@ -1,7 +1,7 @@
-use crate::chars::{is_blank, is_space, number, trim};
+use crate::chars::{is_blank, is_space, line_feeds, number, trim, utf16_len};
 use crate::clean::{link_title, url};
 use crate::dom::{Data, Dom, fragment};
-use crate::model::{Failure, Kind, Node, Result, Warnings, blocks, check, language, table, visible};
+use crate::model::{Failure, Kind, LIMIT, Node, Result, Warnings, Wrapping, blocks, check, language, table, visible};
 
 const REMOVED: [&str; 20] = [
     "script", "style", "template", "noscript", "iframe", "object", "embed", "svg", "math", "canvas", "form", "input",
@@ -31,11 +31,14 @@ const TABLE_PARTS: [&str; 6] = ["tbody", "thead", "tfoot", "tr", "td", "th"];
 
 #[derive(Debug, Clone, Copy)]
 pub struct Bounds {
-    pub tags: usize,
-    pub nodes: usize,
+    tags: usize,
+    nodes: usize,
+    editor_text: bool,
 }
 
-pub const BOUNDS: Bounds = Bounds { tags: 2000, nodes: 5000 };
+pub const BOUNDS: Bounds = Bounds { tags: 2000, nodes: 5000, editor_text: false };
+pub const CLEAN_BOUNDS: Bounds = Bounds { tags: 50_000, nodes: 100_000, editor_text: false };
+pub const RICH_BOUNDS: Bounds = Bounds { editor_text: true, ..CLEAN_BOUNDS };
 
 fn allowed(tag: &str) -> &'static [&'static str] {
     match tag {
@@ -89,6 +92,18 @@ struct Tree {
 }
 
 impl Tree {
+    fn check_editor_text(&self, root: usize) -> Result<()> {
+        let mut stack = vec![root];
+        let mut remaining = LIMIT;
+        while let Some(node) = stack.pop() {
+            if let Data::Text(value) = &self.dom[node].data {
+                remaining = remaining.checked_sub(utf16_len(value)).ok_or(Failure::Length)?;
+            }
+            stack.extend(&self.dom[node].children);
+        }
+        Ok(())
+    }
+
     fn tag(&self, node: usize) -> Option<&str> {
         match &self.dom[node].data {
             Data::Element { name, .. } => Some(&name.local),
@@ -180,29 +195,26 @@ impl Tree {
 struct Projector<'a> {
     elements: Vec<Element>,
     warnings: &'a mut Warnings,
+    wrapping: Wrapping,
 }
 
 fn read(source: &str, bounds: Bounds, warnings: &mut Warnings) -> Result<Vec<Element>> {
-    let (dom, root) = fragment(source);
+    let (dom, root) = fragment(source, bounds.nodes)?;
     let tree = Tree { dom };
+    if bounds.editor_text {
+        tree.check_editor_text(root)?;
+    }
     let mut elements = vec![Element { tag: "root".into(), ..Element::default() }];
-    let mut stack = vec![(root, 0_usize, 0_usize)];
-    let mut size = 0;
+    let mut stack = vec![(root, 0_usize)];
 
-    while let Some((node, target, depth)) = stack.pop() {
-        size += 1;
-
-        if size > bounds.nodes || depth > 64 {
-            return Err(Failure::Structure);
-        }
-
+    while let Some((node, target)) = stack.pop() {
         let mut parent = target;
 
         match &tree.dom[node].data {
             Data::Text(value) => {
                 let id = elements.len();
 
-                elements.push(Element { tag: "#text".into(), value: value.clone(), ..Element::default() });
+                elements.push(Element { tag: "#text".into(), value: line_feeds(value), ..Element::default() });
                 elements[target].children.push(id);
                 continue;
             }
@@ -242,14 +254,14 @@ fn read(source: &str, bounds: Bounds, warnings: &mut Warnings) -> Result<Vec<Ele
                 let mut kept = Vec::new();
 
                 for attribute in attrs {
-                    let name = attribute.name.local.to_string();
+                    let name = &*attribute.name.local;
 
                     if name.starts_with("on") || name == "data-style" {
                         continue;
                     }
 
-                    if permitted.contains(&name.as_str()) {
-                        kept.push((name, attribute.value.to_string()));
+                    if permitted.contains(&name) {
+                        kept.push((name.to_owned(), attribute.value.to_string()));
                     } else {
                         warnings.count("attributes");
                     }
@@ -263,7 +275,7 @@ fn read(source: &str, bounds: Bounds, warnings: &mut Warnings) -> Result<Vec<Ele
         }
 
         for child in tree.dom[node].children.iter().rev() {
-            stack.push((*child, parent, depth + 1));
+            stack.push((*child, parent));
         }
     }
 
@@ -518,25 +530,25 @@ impl Projector<'_> {
                 let children = nodes(children);
 
                 match url(&href, self.warnings) {
-                    Some(href) => decorate(children, &Node::link(href, title, Vec::new())),
+                    Some(href) => self.wrapping.decorate(children, &Node::link(href, title, Vec::new()))?,
                     None => children,
                 }
             }
-            _ => self.container(id, &tag, nodes(children)),
+            _ => self.container(id, &tag, nodes(children))?,
         };
 
         Ok(plain(result))
     }
 
-    fn container(&mut self, id: usize, tag: &str, children: Vec<Node>) -> Vec<Node> {
+    fn container(&mut self, id: usize, tag: &str, children: Vec<Node>) -> Result<Vec<Node>> {
         let element = &self.elements[id];
 
         if let Some(kind) = emphasis(tag) {
-            return decorate(children, &Node::new(kind));
+            return self.wrapping.decorate(children, &Node::new(kind));
         }
 
         if let Some(level) = heading(tag) {
-            return blocks(children)
+            return Ok(blocks(children)
                 .into_iter()
                 .map(|child| {
                     if child.is(Kind::Paragraph) {
@@ -545,11 +557,11 @@ impl Projector<'_> {
                         child
                     }
                 })
-                .collect();
+                .collect());
         }
 
         match tag {
-            "blockquote" => return vec![Node::parent(Kind::Quote, blocks(children))],
+            "blockquote" => return Ok(vec![Node::parent(Kind::Quote, unlisted(children))]),
             "li" => {
                 if element.has("value") {
                     self.warnings.count("counters");
@@ -561,9 +573,9 @@ impl Projector<'_> {
                     .find(|child| self.elements[**child].tag == "checkbox")
                     .map(|child| self.elements[*child].checked);
 
-                return vec![Node { checked, ..Node::parent(Kind::ListItem, blocks(children)) }];
+                return Ok(vec![Node { checked, ..Node::parent(Kind::ListItem, unlisted(children)) }]);
             }
-            "ul" | "ol" => return vec![self.list(id, tag == "ol", children)],
+            "ul" | "ol" => return Ok(vec![self.list(id, tag == "ol", children)]),
             _ => {}
         }
 
@@ -572,16 +584,14 @@ impl Projector<'_> {
                 self.warnings.count("containers");
             }
 
-            return blocks(children);
+            return Ok(blocks(children));
         }
 
         if !WRAPPERS.contains(&tag) {
             self.warnings.count("elements");
         }
 
-        let marks = element.marks.clone();
-
-        marks.into_iter().fold(children, |result, mark| decorate(result, &Node::new(mark)))
+        element.marks.iter().try_fold(children, |result, mark| self.wrapping.decorate(result, &Node::new(*mark)))
     }
 
     #[expect(
@@ -636,32 +646,45 @@ impl Projected {
     }
 }
 
-fn decorate(children: Vec<Node>, wrapper: &Node) -> Vec<Node> {
-    let mut result = Vec::new();
-    let mut pending = Vec::new();
+fn unlisted(children: Vec<Node>) -> Vec<Node> {
+    blocks(children)
+        .into_iter()
+        .flat_map(|child| if child.is(Kind::ListItem) { child.children } else { vec![child] })
+        .collect()
+}
 
-    for mut child in children {
-        if child.kind.is_inline() {
-            pending.push(child);
-            continue;
+fn linked(node: &Node) -> bool {
+    node.is(Kind::Link) || node.children.iter().any(linked)
+}
+
+impl Wrapping {
+    fn decorate(&mut self, children: Vec<Node>, wrapper: &Node) -> Result<Vec<Node>> {
+        let mut result = Vec::new();
+        let mut pending = Vec::new();
+
+        for mut child in children {
+            if child.kind.is_inline() && !(wrapper.is(Kind::Link) && linked(&child)) {
+                pending.push(child);
+                continue;
+            }
+
+            if !pending.is_empty() {
+                result.push(self.wrap(std::mem::take(&mut pending), wrapper)?);
+            }
+
+            if child.kind.is_container() && !child.is(Kind::Link) {
+                child.children = self.decorate(std::mem::take(&mut child.children), wrapper)?;
+            }
+
+            result.push(child);
         }
 
         if !pending.is_empty() {
-            result.push(Node { children: std::mem::take(&mut pending), ..wrapper.clone() });
+            result.push(self.wrap(pending, wrapper)?);
         }
 
-        if child.kind.is_container() {
-            child.children = decorate(std::mem::take(&mut child.children), wrapper);
-        }
-
-        result.push(child);
+        Ok(result)
     }
-
-    if !pending.is_empty() {
-        result.push(Node { children: pending, ..wrapper.clone() });
-    }
-
-    result
 }
 
 fn doctype(source: &str) -> bool {
@@ -673,7 +696,7 @@ fn doctype(source: &str) -> bool {
 }
 
 pub fn parse(source: &str, bounds: Bounds, warnings: &mut Warnings) -> Result<Node> {
-    if source.matches('<').count() > bounds.tags {
+    if source.match_indices('<').nth(bounds.tags).is_some() {
         return Err(Failure::HtmlLimit);
     }
 
@@ -682,7 +705,7 @@ pub fn parse(source: &str, bounds: Bounds, warnings: &mut Warnings) -> Result<No
     }
 
     let elements = read(source, bounds, warnings)?;
-    let mut projector = Projector { elements, warnings };
+    let mut projector = Projector { elements, warnings, wrapping: Wrapping::default() };
     let children = projector.project(0)?.into_iter().filter_map(Projected::node).collect();
     let tree = Node::parent(Kind::Document, blocks(children));
 
@@ -725,6 +748,34 @@ mod tests {
             html("<span style=\"font-weight:700;font-style:italic\">a</span> <b style=\"font-weight:normal\">b</b>");
 
         assert_eq!(result, "<p><em><strong>a</strong></em> b</p>");
+    }
+
+    #[test]
+    fn preserves_word_and_google_docs_clipboard_runs_across_chunks() {
+        for fragment in [
+            "<p class='MsoNormal'><strong>résumé</strong></p>",
+            "<b id='docs-internal-guid-x' style='font-weight:normal'><p><span style='font-weight:700'>résumé</span></p></b>",
+        ] {
+            let source = format!("<!--{}-->{fragment}", "é".repeat(300));
+            assert_eq!(html(&source).0, "<p><strong>résumé</strong></p>");
+        }
+    }
+
+    #[test]
+    fn bounds_the_link_copies_around_blocks() {
+        let link = |title: usize| format!("<a href='/' title='{}'>{}", "y".repeat(title), "<p>x".repeat(1000));
+        assert!(matches!(parse(&link(100_000), CLEAN_BOUNDS, &mut Warnings::default()), Err(Failure::Structure)));
+        assert!(parse(&link(1000), CLEAN_BOUNDS, &mut Warnings::default()).is_ok());
+    }
+
+    #[test]
+    fn counts_editor_text_after_decoding_and_before_cleaning() {
+        let fragment = format!("<p>{}</p><br><p>🙂&amp;\n</p><template>excluded</template>", " ".repeat(LIMIT - 4));
+        let mut warnings = Warnings::default();
+        assert!(parse(&fragment, RICH_BOUNDS, &mut warnings).is_ok());
+        let longer = format!("{fragment}<span hidden>x</span>");
+        assert!(matches!(parse(&longer, RICH_BOUNDS, &mut warnings), Err(Failure::Length)));
+        assert!(parse(&longer, CLEAN_BOUNDS, &mut warnings).is_ok());
     }
 
     #[test]

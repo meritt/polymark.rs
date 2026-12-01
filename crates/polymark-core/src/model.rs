@@ -118,27 +118,38 @@ impl Node {
     }
 }
 
+/// Reason a conversion or clipboard cleaning was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
+    /// A format name is unknown.
     Format,
+    /// The source or editor text exceeds its UTF-16 limit.
     Length,
+    /// The source contains a NUL character or an adapter rejected malformed Unicode.
     Unicode,
+    /// The document exceeds a node, nesting or parser work limit.
     Structure,
+    /// A table exceeds the supported dimensions.
     Table,
+    /// The HTML source exceeds its limit on literal opening angle brackets.
     HtmlLimit,
+    /// The target format cannot preserve the document.
     Representation,
+    /// The serialized conversion exceeds the output limit.
     Output,
+    /// The document contains an unsupported construct.
     Unsupported,
 }
 
 impl Failure {
+    /// Returns the stable error code shared with the language bindings.
     #[must_use]
     pub fn code(self) -> &'static str {
         match self {
             Failure::Format => "format",
-            Failure::Length => "length",
+            Failure::Length => "too_large",
             Failure::Unicode => "unicode",
-            Failure::Structure => "structure",
+            Failure::Structure => "too_complex",
             Failure::Table => "table",
             Failure::HtmlLimit => "htmlLimit",
             Failure::Representation => "representation",
@@ -148,16 +159,23 @@ impl Failure {
     }
 }
 
+/// A successful value or the reason the input was refused.
 pub type Result<T> = std::result::Result<T, Failure>;
 
+/// Counts of losses or special characters, in order of first occurrence.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Warnings(pub Vec<(&'static str, u32)>);
+pub struct Warnings(
+    /// Warning keys and their occurrence counts.
+    pub Vec<(&'static str, u32)>,
+);
 
 impl Warnings {
+    /// Records one occurrence.
     pub fn count(&mut self, key: &'static str) {
         self.add(key, 1);
     }
 
+    /// Records a number of occurrences.
     pub fn add(&mut self, key: &'static str, amount: u32) {
         match self.0.iter_mut().find(|(known, _)| *known == key) {
             Some((_, total)) => *total += amount,
@@ -165,19 +183,42 @@ impl Warnings {
         }
     }
 
+    /// Adds counts from another conversion stage.
     pub fn merge(&mut self, other: Warnings) {
         for (key, amount) in other.0 {
             self.add(key, amount);
         }
     }
 
+    /// Reports whether the key was recorded.
     #[must_use]
     pub fn has(&self, key: &str) -> bool {
         self.0.iter().any(|(known, _)| *known == key)
     }
 }
 
+/// Maximum UTF-16 code units in ordinary input or editor text.
 pub const LIMIT: usize = 30_000;
+pub(crate) const MAX_NODES: usize = 5000;
+const WRAPPER_COPY: usize = 500;
+
+#[derive(Debug)]
+pub struct Wrapping(usize);
+
+impl Default for Wrapping {
+    fn default() -> Self {
+        Self(50_000_000)
+    }
+}
+
+impl Wrapping {
+    pub fn wrap(&mut self, children: Vec<Node>, wrapper: &Node) -> Result<Node> {
+        let cost = WRAPPER_COPY + wrapper.href.len() + wrapper.title.len();
+
+        self.0 = self.0.checked_sub(cost).ok_or(Failure::Structure)?;
+        Ok(Node { children, ..wrapper.clone() })
+    }
+}
 
 pub fn prose(value: &str) -> Vec<Node> {
     let mut result = Vec::new();
@@ -287,7 +328,7 @@ pub fn check(tree: &Node) -> Result<()> {
     while let Some((node, depth)) = stack.pop() {
         size += 1;
 
-        if size > 5000 || depth > 16 {
+        if size > MAX_NODES || depth > 16 {
             return Err(Failure::Structure);
         }
 

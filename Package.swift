@@ -1,8 +1,8 @@
-// swift-tools-version: 6.2
+// swift-tools-version: 6.4
 import Foundation
 import PackageDescription
 
-let release: (url: String, checksum: String)? = (url: "https://github.com/meritt/polymark.rs/releases/download/v0.1.0/polymark-v0.1.0-xcframework.zip", checksum: "4e98c72aa0108efaf4ca7a61c4805df4835386cd1b23c2e14d2966b7fcd32c37")
+let release: (url: String, checksum: String)? = (url: "https://github.com/meritt/polymark.rs/releases/download/v0.2.0/polymark-v0.2.0-xcframework.zip", checksum: "93d160d1a843e7270a445ae81a54764cd619c10ba8b7f41cb7ed8e28ec855b0e")
 
 let local = "packages/swift/PolymarkFFI.xcframework"
 let ffi: Target
@@ -16,7 +16,7 @@ if FileManager.default.fileExists(atPath: Context.packageDirectory + "/" + local
 
 let package = Package(
     name: "Polymark",
-    platforms: [.macOS(.v26)],
+    platforms: [.macOS(.v27)],
     products: [
         .library(name: "Polymark", targets: ["Polymark"]),
     ],
