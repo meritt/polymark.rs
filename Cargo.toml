@@ -5,7 +5,7 @@ members = ["crates/*", "xtask"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT"
 authors = ["Alexey Simonenko <alexey@simonenko.dev>"]
 repository = "https://github.com/meritt/polymark.rs"
@@ -35,6 +35,3 @@ missing_panics_doc = "allow"
 [profile.release]
 lto = true
 codegen-units = 1
-
-[profile.test]
-opt-level = 3

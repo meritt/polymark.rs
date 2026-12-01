@@ -334,7 +334,7 @@ impl Projector<'_> {
         }
 
         let content = if flat {
-            parts.into_iter().next().map(|part| part.children).unwrap_or_default()
+            parts.into_iter().next().map_or_default(|part| part.children)
         } else {
             let text = self.payload(id, true, true);
             let squeezed: String = text

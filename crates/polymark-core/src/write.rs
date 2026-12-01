@@ -856,9 +856,7 @@ impl Writer<'_> {
             for item in &node.children {
                 let mut body = Vec::new();
 
-                for position in 0..item.children.len() {
-                    let child = &item.children[position];
-
+                for child in &item.children {
                     body.push(if tight && child.is(Kind::Paragraph) {
                         inlines(&child.children, self.format)?
                     } else {
